@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Radiating IR signal arcs -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.65"
+        android:strokeLineCap="round"
+        android:pathData="M7.76,4.14 A6.6,6.6 0 0,1 16.24,4.14" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.65"
+        android:strokeLineCap="round"
+        android:pathData="M9.56,6.29 A3.8,3.8 0 0,1 14.44,6.29" />
+    <!-- Remote control body with power button, D-pad ring, and bottom key cutouts -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M8.7,8.8 L15.3,8.8 A2.2,2.2 0 0,1 17.5,11.0 L17.5,20.0 A2.2,2.2 0 0,1 15.3,22.2 L8.7,22.2 A2.2,2.2 0 0,1 6.5,20.0 L6.5,11.0 A2.2,2.2 0 0,1 8.7,8.8 Z M12,10.35 A1.05,1.05 0 1,0 12,12.45 A1.05,1.05 0 1,0 12,10.35 Z M12,13.55 A2.45,2.45 0 1,0 12,18.45 A2.45,2.45 0 1,0 12,13.55 Z M12,14.95 A1.05,1.05 0 1,0 12,17.05 A1.05,1.05 0 1,0 12,14.95 Z M9.75,19.3 A0.85,0.85 0 1,0 9.75,21.0 A0.85,0.85 0 1,0 9.75,19.3 Z M14.25,19.3 A0.85,0.85 0 1,0 14.25,21.0 A0.85,0.85 0 1,0 14.25,19.3 Z" />
+</vector>

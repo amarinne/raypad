@@ -1,0 +1,22 @@
+RayPad
+Copyright (c) 2026 amarinne
+
+This software is licensed under the GNU General Public License v3.0 (see LICENSE).
+
+## Bundled Open-Source Data
+
+The bundled offline IR search index (`app/src/main/assets/irdb-index.json.gz`)
+is compiled from the following open-source infrared repositories:
+
+- Flipper-IRDB (Lucaslhm/Flipper-IRDB) — CC0-1.0
+- Flipper Devices IRDB (flipperdevices/IRDB) — MIT License
+- SmartIR (smartHomeHub/SmartIR) — MIT License
+
+All IR protocol encoders and stateful air-conditioner encoders in RayPad are
+original Kotlin implementations.
+
+## Trademarks & Affiliation
+
+RayPad is an independent open-source project and is not affiliated with,
+endorsed by, or sponsored by Flipper Devices Inc., Xiaomi Inc., or any
+appliance manufacturer mentioned in bundled device presets.

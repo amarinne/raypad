@@ -1,0 +1,30 @@
+name: Bug report
+description: Report a crash, broken IR/NFC command, or UI bug
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: RayPad version
+      placeholder: "e.g. 1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Phone model, Android version, and IR/NFC setup
+      placeholder: "e.g. Xiaomi 14, Android 15 (HyperOS), built-in IR, Magisk root"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true

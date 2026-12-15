@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RayPad</string>
+    <string name="nfc_hce_service_desc">RayPad NFC HCE</string>
+    <string name="nfc_hce_aid_group_desc">RayPad Type 4 NDEF &amp; ISO-DEP</string>
+    <string name="widget_quick_ir_name">RayPad</string>
+    <string name="widget_quick_ir_desc">Pinned IR and NFC widget</string>
+    <string name="widget_remote_pad_name">Remote Pad</string>
+    <string name="widget_remote_pad_desc">Multi-button widget for one remote</string>
+    <string name="widget_remote_pad_pick">Tap to pick a remote</string>
+    <string name="widget_remote_pad_configure">Configure widget</string>
+    <string name="widget_blast_label">Power</string>
+    <string name="widget_nfc_label">NFC</string>
+    <string name="widget_empty_title">Pin a remote or card</string>
+    <string name="qs_tile_label">RayPad</string>
+    <string name="qs_tile_subtitle">IR &amp; NFC</string>
+    <string name="qs_tile_state_desc">Open RayPad</string>
+    <string name="nfc_broadcast_channel_name">NFC broadcasting</string>
+</resources>

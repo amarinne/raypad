@@ -1,0 +1,24 @@
+name: Device or hardware compatibility
+description: Report a working or failing AC protocol, external IR adapter, or NFC chipset
+labels: ["compatibility"]
+body:
+  - type: input
+    id: hardware
+    attributes:
+      label: Appliance, IR adapter, or phone NFC chipset
+      placeholder: "e.g. Daikin inverter AC / Tiqiaa USB-C dongle / Samsung NXP NFC"
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone model and Android version
+      placeholder: "e.g. Poco F6, Android 15"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What worked, what failed, and any sample .ir capture
+    validations:
+      required: true

@@ -1,0 +1,393 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg"
+    android:orientation="vertical"
+    android:padding="8dp">
+
+    <!-- Minimal empty state when no remotes are pinned -->
+    <LinearLayout
+        android:id="@+id/widget_empty"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:background="@drawable/widget_tile_bg"
+        android:gravity="center"
+        android:orientation="horizontal"
+        android:paddingHorizontal="12dp"
+        android:visibility="gone">
+
+        <FrameLayout
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:background="@drawable/widget_badge_bg"
+            android:padding="1dp">
+
+            <ImageView
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:contentDescription="@null"
+                android:scaleType="centerCrop"
+                android:src="@drawable/ic_cat_remote" />
+        </FrameLayout>
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/widget_empty_title"
+            android:textColor="#94A1B3"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- Row 1 (Slots 0 & 1) -->
+    <LinearLayout
+        android:id="@+id/widget_row_1"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:orientation="horizontal">
+
+        <!-- Slot 0 -->
+        <LinearLayout
+            android:id="@+id/widget_tile_0"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/widget_tile_bg"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="6dp">
+
+            <FrameLayout
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:background="@drawable/widget_badge_bg"
+                android:padding="1dp">
+
+                <ImageView
+                    android:id="@+id/widget_badge_0"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="@null"
+                    android:scaleType="centerCrop"
+                    android:src="@drawable/ic_cat_tv" />
+            </FrameLayout>
+
+            <TextView
+                android:id="@+id/widget_title_0"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="8dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Samsung"
+                android:textColor="#F2F5F9"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <ImageView
+                android:id="@+id/widget_pwr_0"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="@drawable/widget_power_btn"
+                android:contentDescription="@string/widget_blast_label"
+                android:padding="8dp"
+                android:src="@drawable/ic_widget_power" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/widget_gap_1"
+            android:layout_width="6dp"
+            android:layout_height="match_parent" />
+
+        <!-- Slot 1 -->
+        <LinearLayout
+            android:id="@+id/widget_tile_1"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/widget_tile_bg"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="6dp">
+
+            <FrameLayout
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:background="@drawable/widget_badge_bg"
+                android:padding="1dp">
+
+                <ImageView
+                    android:id="@+id/widget_badge_1"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="@null"
+                    android:scaleType="centerCrop"
+                    android:src="@drawable/ic_cat_nfc" />
+            </FrameLayout>
+
+            <TextView
+                android:id="@+id/widget_title_1"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="8dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Office"
+                android:textColor="#F2F5F9"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <ImageView
+                android:id="@+id/widget_pwr_1"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="@drawable/widget_nfc_active_btn"
+                android:contentDescription="@string/widget_nfc_label"
+                android:padding="8dp"
+                android:src="@drawable/ic_widget_nfc_active" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Row 2 (Slots 2 & 3) -->
+    <LinearLayout
+        android:id="@+id/widget_row_2"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="6dp"
+        android:layout_weight="1"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <!-- Slot 2 -->
+        <LinearLayout
+            android:id="@+id/widget_tile_2"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/widget_tile_bg"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="6dp">
+
+            <FrameLayout
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:background="@drawable/widget_badge_bg"
+                android:padding="1dp">
+
+                <ImageView
+                    android:id="@+id/widget_badge_2"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="@null"
+                    android:scaleType="centerCrop"
+                    android:src="@drawable/ic_cat_ac" />
+            </FrameLayout>
+
+            <TextView
+                android:id="@+id/widget_title_2"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="8dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Aikibi"
+                android:textColor="#F2F5F9"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <ImageView
+                android:id="@+id/widget_pwr_2"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="@drawable/widget_power_btn"
+                android:contentDescription="@string/widget_blast_label"
+                android:padding="8dp"
+                android:src="@drawable/ic_widget_power" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/widget_gap_2"
+            android:layout_width="6dp"
+            android:layout_height="match_parent" />
+
+        <!-- Slot 3 -->
+        <LinearLayout
+            android:id="@+id/widget_tile_3"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/widget_tile_bg"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="6dp">
+
+            <FrameLayout
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:background="@drawable/widget_badge_bg"
+                android:padding="1dp">
+
+                <ImageView
+                    android:id="@+id/widget_badge_3"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="@null"
+                    android:scaleType="centerCrop"
+                    android:src="@drawable/ic_cat_fan" />
+            </FrameLayout>
+
+            <TextView
+                android:id="@+id/widget_title_3"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="8dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Senko"
+                android:textColor="#F2F5F9"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <ImageView
+                android:id="@+id/widget_pwr_3"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="@drawable/widget_power_btn"
+                android:contentDescription="@string/widget_blast_label"
+                android:padding="8dp"
+                android:src="@drawable/ic_widget_power" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Row 3 (Slots 4 & 5, shown when resized taller e.g. 4x3) -->
+    <LinearLayout
+        android:id="@+id/widget_row_3"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="6dp"
+        android:layout_weight="1"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <!-- Slot 4 -->
+        <LinearLayout
+            android:id="@+id/widget_tile_4"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/widget_tile_bg"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="6dp">
+
+            <FrameLayout
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:background="@drawable/widget_badge_bg"
+                android:padding="1dp">
+
+                <ImageView
+                    android:id="@+id/widget_badge_4"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="@null"
+                    android:scaleType="centerCrop"
+                    android:src="@drawable/ic_cat_nfc" />
+            </FrameLayout>
+
+            <TextView
+                android:id="@+id/widget_title_4"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="8dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Office"
+                android:textColor="#F2F5F9"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <ImageView
+                android:id="@+id/widget_pwr_4"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="@drawable/widget_power_btn"
+                android:contentDescription="@string/widget_nfc_label"
+                android:padding="8dp"
+                android:src="@drawable/ic_widget_nfc" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/widget_gap_3"
+            android:layout_width="6dp"
+            android:layout_height="match_parent" />
+
+        <!-- Slot 5 -->
+        <LinearLayout
+            android:id="@+id/widget_tile_5"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/widget_tile_bg"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="6dp">
+
+            <FrameLayout
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:background="@drawable/widget_badge_bg"
+                android:padding="1dp">
+
+                <ImageView
+                    android:id="@+id/widget_badge_5"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="@null"
+                    android:scaleType="centerCrop"
+                    android:src="@drawable/ic_cat_nfc" />
+            </FrameLayout>
+
+            <TextView
+                android:id="@+id/widget_title_5"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="8dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Home Key"
+                android:textColor="#F2F5F9"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <ImageView
+                android:id="@+id/widget_pwr_5"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="@drawable/widget_power_btn"
+                android:contentDescription="@string/widget_nfc_label"
+                android:padding="8dp"
+                android:src="@drawable/ic_widget_nfc" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>

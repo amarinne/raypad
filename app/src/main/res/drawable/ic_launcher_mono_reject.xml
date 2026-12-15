@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group android:translateX="18" android:translateY="18" android:scaleX="1.636364" android:scaleY="1.636364">
+        <path android:fillColor="#FF000000" android:pathData="M26,4h3v1h-3zM23,5h9v1h-9zM21,6h13v1h-13zM20,7h8v1h-8zM29,7h6v1h-6zM19,8h10v1h-10zM30,8h6v1h-6zM19,9h10v1h-10zM30,9h1v1h-1zM33,9h8v1h-8zM18,10h13v1h-13zM41,10h1v1h-1zM18,11h1v1h-1zM20,11h21v1h-21zM17,12h1v1h-1zM35,12h1v1h-1zM9,13h10v1h-10zM21,13h7v1h-7zM36,13h1v1h-1zM8,14h1v1h-1zM14,14h2v1h-2zM17,14h6v1h-6zM24,14h13v1h-13zM8,15h1v1h-1zM14,15h1v1h-1zM16,15h3v1h-3zM21,15h1v1h-1zM23,15h5v1h-5zM37,15h1v1h-1zM8,16h1v1h-1zM10,16h2v1h-2zM14,16h5v1h-5zM21,16h7v1h-7zM37,16h1v1h-1zM9,17h1v1h-1zM12,17h1v1h-1zM15,17h3v1h-3zM22,17h5v1h-5zM37,17h1v1h-1zM10,18h1v1h-1zM13,18h2v1h-2zM22,18h5v1h-5zM38,18h1v1h-1zM11,19h1v1h-1zM15,19h2v1h-2zM38,19h1v1h-1zM12,20h1v1h-1zM17,20h2v1h-2zM38,20h1v1h-1zM13,21h2v1h-2zM19,21h1v1h-1zM39,21h1v1h-1zM15,22h3v1h-3zM39,22h1v1h-1zM18,23h1v1h-1zM39,23h1v1h-1zM19,24h1v1h-1zM39,24h1v1h-1zM19,25h1v1h-1zM39,25h1v1h-1zM19,26h1v1h-1zM39,26h1v1h-1zM19,27h1v1h-1zM39,27h1v1h-1zM19,28h1v1h-1zM40,28h1v1h-1zM17,29h3v1h-3zM40,29h1v1h-1zM14,30h3v1h-3zM19,30h3v1h-3zM40,30h1v1h-1zM13,31h1v1h-1zM16,31h1v1h-1zM19,31h1v1h-1zM22,31h1v1h-1zM40,31h1v1h-1zM13,32h1v1h-1zM16,32h1v1h-1zM19,32h1v1h-1zM22,32h1v1h-1zM40,32h1v1h-1zM13,33h1v1h-1zM16,33h1v1h-1zM19,33h1v1h-1zM22,33h1v1h-1zM24,33h2v1h-2zM40,33h1v1h-1zM13,34h1v1h-1zM22,34h2v1h-2zM26,34h1v1h-1zM40,34h1v1h-1zM13,35h1v1h-1zM26,35h1v1h-1zM40,35h1v1h-1zM13,36h1v1h-1zM25,36h1v1h-1zM40,36h1v1h-1zM14,37h1v1h-1zM24,37h1v1h-1zM40,37h1v1h-1zM15,38h1v1h-1zM23,38h1v1h-1zM40,38h1v1h-1zM16,39h1v1h-1zM22,39h1v1h-1zM40,39h1v1h-1zM16,40h1v1h-1zM21,40h1v1h-1zM40,40h1v1h-1zM15,41h1v1h-1zM20,41h1v1h-1zM40,41h1v1h-1zM15,42h1v1h-1zM20,42h1v1h-1zM40,42h1v1h-1zM15,43h1v1h-1zM20,43h1v1h-1zM40,43h1v1h-1zM15,44h1v13h-1zM20,44h1v13h-1zM40,44h1v13h-1z" />
+    </group>
+</vector>
