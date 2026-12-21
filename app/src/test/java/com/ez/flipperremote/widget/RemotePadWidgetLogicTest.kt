@@ -150,4 +150,52 @@ class RemotePadWidgetLogicTest {
         )
         assertEquals(listOf(AcWidgetAction.MODE, AcWidgetAction.POWER), filtered)
     }
+
+    @Test
+    fun autoCompletesConfigOnlyForFreshProgrammaticPin() {
+        // Explicit gear-button reconfigure always opens picker UI.
+        assertFalse(
+            RemotePadWidgetLogic.shouldAutoCompletePinnedWidgetConfig(
+                explicitReconfigure = true,
+                hasResolvedPendingPin = true,
+                hasSavedConfig = true,
+                wasRecentlyAutoPinned = true,
+            ),
+        )
+        // Launcher opens configure before ACTION_WIDGET_PINNED finishes.
+        assertTrue(
+            RemotePadWidgetLogic.shouldAutoCompletePinnedWidgetConfig(
+                explicitReconfigure = false,
+                hasResolvedPendingPin = true,
+                hasSavedConfig = false,
+                wasRecentlyAutoPinned = false,
+            ),
+        )
+        // Launcher opens configure right after ACTION_WIDGET_PINNED already saved config.
+        assertTrue(
+            RemotePadWidgetLogic.shouldAutoCompletePinnedWidgetConfig(
+                explicitReconfigure = false,
+                hasResolvedPendingPin = false,
+                hasSavedConfig = true,
+                wasRecentlyAutoPinned = true,
+            ),
+        )
+        // Manual widget picker add or later launcher "Widget settings" opens picker UI.
+        assertFalse(
+            RemotePadWidgetLogic.shouldAutoCompletePinnedWidgetConfig(
+                explicitReconfigure = false,
+                hasResolvedPendingPin = false,
+                hasSavedConfig = false,
+                wasRecentlyAutoPinned = false,
+            ),
+        )
+        assertFalse(
+            RemotePadWidgetLogic.shouldAutoCompletePinnedWidgetConfig(
+                explicitReconfigure = false,
+                hasResolvedPendingPin = false,
+                hasSavedConfig = true,
+                wasRecentlyAutoPinned = false,
+            ),
+        )
+    }
 }

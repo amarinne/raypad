@@ -131,6 +131,10 @@ class QuickIrWidgetProvider : AppWidgetProvider() {
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray,
     ) {
+        HomeScreenWidgetPinHelper.onProviderWidgetsUpdated(
+            ComponentName(context.applicationContext, QuickIrWidgetProvider::class.java),
+            appWidgetIds,
+        )
         val pending = goAsync()
         scope.launch {
             try {
@@ -612,11 +616,16 @@ class QuickIrWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        fun requestPinWidget(context: Context): Boolean {
-            val manager = AppWidgetManager.getInstance(context)
-            if (!manager.isRequestPinAppWidgetSupported) return false
-            val provider = ComponentName(context, QuickIrWidgetProvider::class.java)
-            return manager.requestPinAppWidget(provider, null, null)
+        suspend fun requestPinWidget(
+            context: Context,
+            onTokenIssued: ((String) -> Unit)? = null,
+        ): WidgetPinOutcome {
+            val provider = ComponentName(context.applicationContext, QuickIrWidgetProvider::class.java)
+            return HomeScreenWidgetPinHelper.requestPinWidget(
+                context = context,
+                provider = provider,
+                onTokenIssued = onTokenIssued,
+            )
         }
     }
 }

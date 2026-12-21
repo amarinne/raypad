@@ -39,7 +39,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-class HillclimbBugRegressionTest {
+class RemoteRegressionTest {
 
     @Test
     fun b1LibraryRepositorySerializesConcurrentMetaAndFileWrites() = runBlocking {
@@ -425,7 +425,7 @@ class HillclimbBugRegressionTest {
 
     @Test
     fun astraP1SaveFileIfContentDistinctPreservesCategoryAndNeverOverwrites() = runBlocking {
-        val tmp = Files.createTempDirectory("astra-mi-import-").toFile()
+        val tmp = Files.createTempDirectory("raypad-mi-import-").toFile()
         try {
             val repo = LibraryRepository.createForDirectory(tmp)
             val acA = "Filetype: IR signals file\nVersion: 1\n# FlipperRemote-AC-Family: DAIKIN\nname: Power_On\ntype: parsed\nprotocol: NEC\naddress: 01 00 00 00\ncommand: 02 00 00 00\n"
@@ -475,7 +475,7 @@ class HillclimbBugRegressionTest {
 
     @Test
     fun astraP1SubGhzDuplicateShellRejectedAndDeduplicated() = runBlocking {
-        val tmp = Files.createTempDirectory("astra-subghz-shell-").toFile()
+        val tmp = Files.createTempDirectory("raypad-subghz-shell-").toFile()
         try {
             val repo = LibraryRepository.createForDirectory(tmp)
             repo.createSubGhzRemoteFromTemplate(
@@ -506,7 +506,7 @@ class HillclimbBugRegressionTest {
 
     @Test
     fun astraP2CorruptLibraryMetaRefusesDestructiveOverwrite() = runBlocking {
-        val tmp = Files.createTempDirectory("astra-meta-corrupt-").toFile()
+        val tmp = Files.createTempDirectory("raypad-meta-corrupt-").toFile()
         try {
             val repo = LibraryRepository.createForDirectory(tmp)
             val saved = repo.saveFile(

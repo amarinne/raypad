@@ -83,6 +83,8 @@ class RemotePadWidgetConfigActivity : ComponentActivity() {
         }
 
         val app = application as FlipperRemoteApp
+        val isExplicitReconfigure =
+            intent?.getBooleanExtra(RemotePadWidgetProvider.EXTRA_EXPLICIT_RECONFIGURE, false) == true
         val savedConfig = RemotePadWidgetStore.load(this, appWidgetId)
         val pendingPin = if (savedConfig == null) RemotePadWidgetStore.loadPendingPin(this) else null
         val resolvedPending = RemotePadWidgetLogic.resolvePendingPinForNewWidget(
@@ -90,6 +92,33 @@ class RemotePadWidgetConfigActivity : ComponentActivity() {
             widgetId = appWidgetId,
             nowMs = System.currentTimeMillis(),
         )
+        val wasRecentlyAutoPinned = if (!isExplicitReconfigure && savedConfig != null) {
+            RemotePadWidgetStore.consumeRecentAutoPin(this, appWidgetId)
+        } else {
+            false
+        }
+        val autoCompleteConfig = when {
+            !RemotePadWidgetLogic.shouldAutoCompletePinnedWidgetConfig(
+                explicitReconfigure = isExplicitReconfigure,
+                hasResolvedPendingPin = resolvedPending != null,
+                hasSavedConfig = savedConfig != null,
+                wasRecentlyAutoPinned = wasRecentlyAutoPinned,
+            ) -> null
+            resolvedPending != null -> resolvedPending
+            else -> savedConfig
+        }
+        if (autoCompleteConfig != null) {
+            RemotePadWidgetStore.save(this, appWidgetId, autoCompleteConfig)
+            if (pendingPin != null && resolvedPending != null) {
+                RemotePadWidgetStore.clearPendingPin(this, expectedToken = pendingPin.token)
+                HomeScreenWidgetPinHelper.notifyPinConfirmed(pendingPin.token, appWidgetId)
+            }
+            RemotePadWidgetProvider.requestUpdate(this, appWidgetId)
+            val result = Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+            setResult(RESULT_OK, result)
+            finish()
+            return
+        }
         if (resolvedPending != null && pendingPin != null) {
             RemotePadWidgetStore.clearPendingPin(this, expectedToken = pendingPin.token)
         }

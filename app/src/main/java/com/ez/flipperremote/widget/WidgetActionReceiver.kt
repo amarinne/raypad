@@ -61,6 +61,15 @@ class WidgetActionReceiver : BroadcastReceiver() {
                     pending.finish()
                 }
             }
+
+            HomeScreenWidgetPinHelper.ACTION_WIDGET_PIN_CONFIRMED -> {
+                val widgetId = intent.getIntExtra(
+                    AppWidgetManager.EXTRA_APPWIDGET_ID,
+                    AppWidgetManager.INVALID_APPWIDGET_ID,
+                )
+                val token = intent.getStringExtra(HomeScreenWidgetPinHelper.EXTRA_PIN_TOKEN)
+                HomeScreenWidgetPinHelper.notifyPinConfirmed(token, widgetId)
+            }
         }
     }
 }

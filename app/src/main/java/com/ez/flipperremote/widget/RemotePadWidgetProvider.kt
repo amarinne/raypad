@@ -6,7 +6,6 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.widget.RemoteViews
@@ -43,7 +42,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import java.util.UUID
 
 @Serializable
 data class RemotePadWidgetConfig(
@@ -124,6 +122,17 @@ enum class AcWidgetAction(val id: String, val label: String) {
 object RemotePadWidgetLogic {
     const val MAX_BUTTONS = 8
     const val PENDING_PIN_TTL_MS = 90_000L
+    const val RECENT_AUTO_PIN_TTL_MS = 15_000L
+
+    fun shouldAutoCompletePinnedWidgetConfig(
+        explicitReconfigure: Boolean,
+        hasResolvedPendingPin: Boolean,
+        hasSavedConfig: Boolean,
+        wasRecentlyAutoPinned: Boolean,
+    ): Boolean {
+        if (explicitReconfigure) return false
+        return hasResolvedPendingPin || (hasSavedConfig && wasRecentlyAutoPinned)
+    }
 
     fun resolvePendingPinForNewWidget(
         pending: PendingPinWidgetRequest?,
@@ -261,6 +270,7 @@ object RemotePadWidgetStore {
     private const val PREFS_NAME = "remote_pad_widget_prefs"
     private const val KEY_PREFIX = "pad_cfg_"
     private const val KEY_PENDING_PIN = "pending_pin_request"
+    private const val KEY_AUTO_PIN_PREFIX = "auto_pin_ts_"
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     fun save(context: Context, appWidgetId: Int, config: RemotePadWidgetConfig) {
@@ -278,7 +288,36 @@ object RemotePadWidgetStore {
 
     fun delete(context: Context, appWidgetId: Int) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().remove("$KEY_PREFIX$appWidgetId").apply()
+        prefs.edit()
+            .remove("$KEY_PREFIX$appWidgetId")
+            .remove("$KEY_AUTO_PIN_PREFIX$appWidgetId")
+            .apply()
+    }
+
+    fun markRecentAutoPin(
+        context: Context,
+        appWidgetId: Int,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID) return
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putLong("$KEY_AUTO_PIN_PREFIX$appWidgetId", nowMs).apply()
+    }
+
+    fun consumeRecentAutoPin(
+        context: Context,
+        appWidgetId: Int,
+        nowMs: Long = System.currentTimeMillis(),
+        ttlMs: Long = RemotePadWidgetLogic.RECENT_AUTO_PIN_TTL_MS,
+    ): Boolean {
+        if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID) return false
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val key = "$KEY_AUTO_PIN_PREFIX$appWidgetId"
+        val ts = prefs.getLong(key, -1L)
+        if (ts < 0L) return false
+        prefs.edit().remove(key).apply()
+        val age = nowMs - ts
+        return age in 0L..ttlMs
     }
 
     fun savePendingPin(context: Context, request: PendingPinWidgetRequest) {
@@ -312,7 +351,9 @@ object RemotePadWidgetStore {
         val resolved = RemotePadWidgetLogic.resolvePendingPinForNewWidget(pending, appWidgetId, nowMs)
         if (resolved != null) {
             save(context, appWidgetId, resolved)
+            markRecentAutoPin(context, appWidgetId, nowMs)
             clearPendingPin(context, expectedToken = pending.token)
+            HomeScreenWidgetPinHelper.notifyPinConfirmed(pending.token, appWidgetId)
         } else if (nowMs - pending.createdAtMs > RemotePadWidgetLogic.PENDING_PIN_TTL_MS) {
             clearPendingPin(context, expectedToken = pending.token)
         }
@@ -354,6 +395,10 @@ class RemotePadWidgetProvider : AppWidgetProvider() {
     private val row2Gaps = listOf(R.id.pad_gap_45, R.id.pad_gap_56, R.id.pad_gap_67)
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        HomeScreenWidgetPinHelper.onProviderWidgetsUpdated(
+            ComponentName(context.applicationContext, RemotePadWidgetProvider::class.java),
+            appWidgetIds,
+        )
         val pending = goAsync()
         scope.launch {
             try {
@@ -923,6 +968,7 @@ class RemotePadWidgetProvider : AppWidgetProvider() {
         val intent = Intent(context, RemotePadWidgetConfigActivity::class.java).apply {
             action = AppWidgetManager.ACTION_APPWIDGET_CONFIGURE
             putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
+            putExtra(EXTRA_EXPLICIT_RECONFIGURE, true)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return PendingIntent.getActivity(
@@ -940,6 +986,7 @@ class RemotePadWidgetProvider : AppWidgetProvider() {
         const val EXTRA_FOB_KEY = "extra_pad_fob_key"
         const val EXTRA_BUTTON_KEY = "extra_pad_button_key"
         const val EXTRA_PIN_TOKEN = "extra_pad_pin_token"
+        const val EXTRA_EXPLICIT_RECONFIGURE = "extra_pad_explicit_reconfigure"
         const val ACTION_KEY_NFC_TOGGLE = "ITEM:NFC_TOGGLE"
         const val ACTION_KEY_FLIPPER_HANDOFF = "ITEM:FLIPPER_HANDOFF"
         const val ACTION_KEY_OPEN_FOB = "FOB:OPEN"
@@ -988,9 +1035,11 @@ class RemotePadWidgetProvider : AppWidgetProvider() {
             scope.launch {
                 try {
                     RemotePadWidgetStore.save(appCtx, widgetId, config)
+                    RemotePadWidgetStore.markRecentAutoPin(appCtx, widgetId)
                     RemotePadWidgetStore.clearPendingPin(appCtx, expectedToken = token)
                     val manager = AppWidgetManager.getInstance(appCtx)
                     RemotePadWidgetProvider().renderWidgets(appCtx, manager, intArrayOf(widgetId))
+                    HomeScreenWidgetPinHelper.notifyPinConfirmed(token, widgetId)
                 } finally {
                     onComplete()
                 }
@@ -1124,27 +1173,80 @@ class RemotePadWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        fun requestPinWidget(context: Context): Boolean {
-            val manager = AppWidgetManager.getInstance(context)
-            if (!manager.isRequestPinAppWidgetSupported) return false
-            val provider = ComponentName(context, RemotePadWidgetProvider::class.java)
-            return manager.requestPinAppWidget(provider, null, null)
+        suspend fun requestPinWidget(
+            context: Context,
+            onTokenIssued: ((String) -> Unit)? = null,
+        ): WidgetPinOutcome {
+            val appCtx = context.applicationContext
+            val provider = ComponentName(appCtx, RemotePadWidgetProvider::class.java)
+            return HomeScreenWidgetPinHelper.requestPinWidget(
+                context = appCtx,
+                provider = provider,
+                onBeforeLaunch = { _, _ -> RemotePadWidgetStore.clearPendingPin(appCtx) },
+                onTokenIssued = onTokenIssued,
+            )
         }
 
-        suspend fun requestPinWidgetForItem(context: Context, item: SavedItem): Boolean =
-            requestPinWidgetForTarget(context = context, itemId = item.id, fobKey = null)
+        suspend fun requestPinWidgetForItem(
+            context: Context,
+            item: SavedItem,
+            onTokenIssued: ((String) -> Unit)? = null,
+        ): WidgetPinOutcome {
+            val widgetOutcome = requestPinWidgetForTarget(
+                context = context,
+                itemId = item.id,
+                fobKey = null,
+                onTokenIssued = onTokenIssued,
+            )
+            if (widgetOutcome != WidgetPinOutcome.UNSUPPORTED) return widgetOutcome
+            return HomeScreenWidgetPinHelper.requestPinShortcutFallback(
+                context = context,
+                stableTargetKey = "item:${item.id}",
+                label = RemoteDisplayFormat.displayTitle(item.title, item.category),
+                category = item.category,
+                imagePath = item.imagePath,
+                itemId = item.id,
+                onTokenIssued = onTokenIssued,
+            )
+        }
 
-        suspend fun requestPinWidgetForSubGhzGroup(context: Context, group: SubGhzRemoteGroup): Boolean =
-            requestPinWidgetForTarget(context = context, itemId = "", fobKey = group.groupKey)
+        suspend fun requestPinWidgetForSubGhzGroup(
+            context: Context,
+            group: SubGhzRemoteGroup,
+            onTokenIssued: ((String) -> Unit)? = null,
+        ): WidgetPinOutcome {
+            val widgetOutcome = requestPinWidgetForTarget(
+                context = context,
+                itemId = "",
+                fobKey = group.groupKey,
+                onTokenIssued = onTokenIssued,
+            )
+            if (widgetOutcome != WidgetPinOutcome.UNSUPPORTED) return widgetOutcome
+            return HomeScreenWidgetPinHelper.requestPinShortcutFallback(
+                context = context,
+                stableTargetKey = "fob:${group.groupKey}",
+                label = RemoteDisplayFormat.displayTitle(group.displayName, group.category),
+                category = group.category,
+                imagePath = group.imagePath,
+                fobKey = group.groupKey,
+                onTokenIssued = onTokenIssued,
+            )
+        }
 
         private suspend fun requestPinWidgetForTarget(
             context: Context,
             itemId: String,
             fobKey: String?,
-        ): Boolean {
+            onTokenIssued: ((String) -> Unit)? = null,
+        ): WidgetPinOutcome {
             val appCtx = context.applicationContext
             val manager = AppWidgetManager.getInstance(appCtx)
-            if (!manager.isRequestPinAppWidgetSupported) return false
+            if (!manager.isRequestPinAppWidgetSupported) return WidgetPinOutcome.UNSUPPORTED
+            if (HomeScreenWidgetPinHelper.detectLauncherFamily(appCtx) == HomeLauncherFamily.HYPEROS_MIUI &&
+                HomeScreenWidgetPinHelper.checkMiuiShortcutPermission(appCtx) == MiuiShortcutPermissionState.DENIED
+            ) {
+                return WidgetPinOutcome.PERMISSION_REQUIRED
+            }
             val provider = ComponentName(appCtx, RemotePadWidgetProvider::class.java)
 
             val previewViews = withContext(Dispatchers.IO) {
@@ -1174,56 +1276,44 @@ class RemotePadWidgetProvider : AppWidgetProvider() {
                 }.getOrNull()
             }
 
-            val token = UUID.randomUUID().toString()
-            val existingIds = manager.getAppWidgetIds(provider).toList()
-            RemotePadWidgetStore.savePendingPin(
-                appCtx,
-                PendingPinWidgetRequest(
-                    token = token,
-                    itemId = itemId,
-                    fobKey = fobKey,
-                    existingWidgetIds = existingIds,
-                    createdAtMs = System.currentTimeMillis(),
-                ),
-            )
-
-            val callbackIntent = Intent(appCtx, WidgetActionReceiver::class.java).apply {
-                action = ACTION_WIDGET_PINNED
-                putExtra(EXTRA_ITEM_ID, itemId)
-                if (!fobKey.isNullOrBlank()) {
-                    putExtra(EXTRA_FOB_KEY, fobKey)
-                }
-                putExtra(EXTRA_PIN_TOKEN, token)
-            }
-            val callbackFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-            val successCallback = PendingIntent.getBroadcast(
-                appCtx,
-                pinCallbackRequestCode(token),
-                callbackIntent,
-                callbackFlags,
-            )
-
             val extras = previewViews?.let { preview ->
                 Bundle().apply {
                     putParcelable(AppWidgetManager.EXTRA_APPWIDGET_PREVIEW, preview)
                 }
             }
 
-            val launched = withContext(Dispatchers.Main) {
-                runCatching {
-                    manager.requestPinAppWidget(provider, extras, successCallback)
-                }.getOrElse {
-                    // Fallback without preview Bundle if launcher rejects RemoteViews extras.
-                    runCatching {
-                        manager.requestPinAppWidget(provider, null, successCallback)
-                    }.getOrDefault(false)
-                }
-            }
-            if (!launched) {
-                RemotePadWidgetStore.clearPendingPin(appCtx, expectedToken = token)
-            }
-            return launched
+            return HomeScreenWidgetPinHelper.requestPinWidget(
+                context = appCtx,
+                provider = provider,
+                previewExtras = extras,
+                buildCallbackIntent = { token ->
+                    Intent(appCtx, WidgetActionReceiver::class.java).apply {
+                        action = ACTION_WIDGET_PINNED
+                        putExtra(EXTRA_ITEM_ID, itemId)
+                        if (!fobKey.isNullOrBlank()) {
+                            putExtra(EXTRA_FOB_KEY, fobKey)
+                        }
+                        putExtra(EXTRA_PIN_TOKEN, token)
+                    }
+                },
+                requestCodeForToken = ::pinCallbackRequestCode,
+                onBeforeLaunch = { token, existingIds ->
+                    RemotePadWidgetStore.savePendingPin(
+                        appCtx,
+                        PendingPinWidgetRequest(
+                            token = token,
+                            itemId = itemId,
+                            fobKey = fobKey,
+                            existingWidgetIds = existingIds,
+                            createdAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                },
+                onCleanup = { token ->
+                    RemotePadWidgetStore.clearPendingPin(appCtx, expectedToken = token)
+                },
+                onTokenIssued = onTokenIssued,
+            )
         }
     }
 }

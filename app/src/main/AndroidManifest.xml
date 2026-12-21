@@ -32,6 +32,19 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="flipperkey" />
         </intent>
+        <intent>
+            <action android:name="miui.intent.action.APP_PERM_EDITOR" />
+        </intent>
+        <intent>
+            <action android:name="android.content.pm.action.CONFIRM_PIN_APPWIDGET" />
+        </intent>
+        <intent>
+            <action android:name="android.content.pm.action.CONFIRM_PIN_SHORTCUT" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
     </queries>
 
     <application

@@ -11,6 +11,7 @@ import androidx.lifecycle.ViewModelProvider
 import com.ez.flipperremote.ui.AppScaffold
 import com.ez.flipperremote.ui.MainViewModel
 import com.ez.flipperremote.ui.theme.FlipperRemoteTheme
+import com.ez.flipperremote.widget.HomeScreenWidgetPinHelper
 import com.ez.flipperremote.widget.QuickIrWidgetProvider
 
 class MainActivity : ComponentActivity() {
@@ -33,11 +34,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        HomeScreenWidgetPinHelper.onAppWindowFocusChanged(hasWindowFocus())
         app.nfcController.attachActivity(this)
         viewModel.refreshEnvironment()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        HomeScreenWidgetPinHelper.onAppWindowFocusChanged(hasFocus)
+    }
+
     override fun onPause() {
+        HomeScreenWidgetPinHelper.onAppWindowFocusChanged(false)
         app.nfcController.detachActivity(this)
         viewModel.onAppBackgrounded()
         super.onPause()

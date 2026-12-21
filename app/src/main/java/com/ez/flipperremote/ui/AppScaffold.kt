@@ -36,11 +36,13 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -57,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ez.flipperremote.R
 import com.ez.flipperremote.model.ItemKind
+import com.ez.flipperremote.widget.HomeScreenWidgetPinHelper
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -70,6 +73,7 @@ fun AppScaffold(viewModel: MainViewModel) {
     val backStack by viewModel.backStack.collectAsState()
     val currentRoute = backStack.current
     val deviceListAnchor by viewModel.deviceListAnchor.collectAsState()
+    val shortcutPermissionPrompt by viewModel.shortcutPermissionPrompt.collectAsState()
 
     val devicesListState = rememberLazyListState()
     val matchListState = rememberLazyListState()
@@ -131,6 +135,40 @@ fun AppScaffold(viewModel: MainViewModel) {
         canPop = backStack.canPop,
         currentRoute = currentRoute,
     )
+
+    shortcutPermissionPrompt?.let {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissShortcutPermissionPrompt,
+            title = { Text("Allow Home screen shortcuts") },
+            text = {
+                Text(
+                    text = "Turn on Home screen shortcuts in RayPad permissions, then return here.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::dismissShortcutPermissionPrompt) {
+                    Text("Cancel")
+                }
+            },
+            confirmButton = {
+                FilledTonalButton(
+                    onClick = {
+                        viewModel.onOpeningShortcutPermissions()
+                        runCatching {
+                            context.startActivity(HomeScreenWidgetPinHelper.buildShortcutPermissionIntent(context))
+                        }.onFailure {
+                            viewModel.dismissShortcutPermissionPrompt()
+                            viewModel.notifyError("Could not open app permissions")
+                        }
+                    },
+                    colors = appTonalButtonColors(),
+                ) {
+                    Text("Open permissions")
+                }
+            },
+        )
+    }
 
     Scaffold(
         bottomBar = {

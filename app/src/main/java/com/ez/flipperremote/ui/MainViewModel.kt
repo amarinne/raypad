@@ -48,8 +48,12 @@ import com.ez.flipperremote.subghz.SubGhzTemplateSlot
 import com.ez.flipperremote.tile.HyperOsLockScreenShortcut
 import com.ez.flipperremote.tile.LockScreenShortcutStatus
 import com.ez.flipperremote.tile.QuickSettingsTileHelper
+import com.ez.flipperremote.widget.HomeLauncherFamily
+import com.ez.flipperremote.widget.HomeScreenWidgetPinHelper
+import com.ez.flipperremote.widget.MiuiShortcutPermissionState
 import com.ez.flipperremote.widget.QuickIrWidgetProvider
 import com.ez.flipperremote.widget.RemotePadWidgetProvider
+import com.ez.flipperremote.widget.WidgetPinOutcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -67,7 +71,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+
+@Immutable
+data class ShortcutPermissionPrompt(
+    val targetLabel: String,
+)
 
 enum class RecoverySection(val label: String) {
     SIBLINGS("Similar"),
@@ -282,6 +292,13 @@ class MainViewModel(
     private val _lockScreenShortcutBusy = MutableStateFlow(false)
     val lockScreenShortcutBusy: StateFlow<Boolean> = _lockScreenShortcutBusy.asStateFlow()
 
+    private val _shortcutPermissionPrompt = MutableStateFlow<ShortcutPermissionPrompt?>(null)
+    val shortcutPermissionPrompt: StateFlow<ShortcutPermissionPrompt?> = _shortcutPermissionPrompt.asStateFlow()
+
+    private val pinLabelsByToken = ConcurrentHashMap<String, String>()
+    private var pendingShortcutPinAction: ((suppressPermissionDialog: Boolean) -> Unit)? = null
+    private var awaitingShortcutPermissionReturn = false
+
     private val _messages = MutableSharedFlow<ActionFeedback>(extraBufferCapacity = 16)
     val messages: SharedFlow<ActionFeedback> = _messages.asSharedFlow()
 
@@ -333,6 +350,12 @@ class MainViewModel(
     )
 
     init {
+        viewModelScope.launch {
+            HomeScreenWidgetPinHelper.lateConfirmations.collect { event ->
+                val label = event.token?.let { pinLabelsByToken.remove(it) } ?: return@collect
+                emit("Added $label to Home screen")
+            }
+        }
         viewModelScope.launch {
             combine(
                 library.items,
@@ -444,6 +467,7 @@ class MainViewModel(
     }
 
     fun refreshEnvironment() {
+        maybeRetryPendingShortcutPin()
         val iconGenBefore = appIconGen.get()
         refreshEnvJob?.cancel()
         refreshEnvJob = viewModelScope.launch(Dispatchers.IO) {
@@ -804,36 +828,131 @@ class MainViewModel(
         }
     }
 
-    fun requestPinHomeWidget() {
-        val launched = runCatching { QuickIrWidgetProvider.requestPinWidget(app) }.getOrDefault(false)
-        if (!launched) {
-            emit("Long-press home screen → Widgets → RayPad")
+    fun requestPinHomeWidget() = requestPinHomeWidgetInternal(suppressPermissionDialog = false)
+
+    private fun requestPinHomeWidgetInternal(suppressPermissionDialog: Boolean) {
+        executePinWidgetRequest(
+            label = "Pinned widget",
+            fallbackMessage = "Long-press home screen → Widgets → RayPad",
+            suppressPermissionDialog = suppressPermissionDialog,
+            retryAction = { suppress -> requestPinHomeWidgetInternal(suppress) },
+        ) { onTokenIssued ->
+            QuickIrWidgetProvider.requestPinWidget(app, onTokenIssued = onTokenIssued)
         }
     }
 
-    fun requestPinRemotePadWidget() {
-        val launched = runCatching { RemotePadWidgetProvider.requestPinWidget(app) }.getOrDefault(false)
-        if (!launched) {
-            emit("Long-press home screen → Widgets → Remote Pad")
+    fun requestPinRemotePadWidget() = requestPinRemotePadWidgetInternal(suppressPermissionDialog = false)
+
+    private fun requestPinRemotePadWidgetInternal(suppressPermissionDialog: Boolean) {
+        executePinWidgetRequest(
+            label = "Remote Pad",
+            fallbackMessage = "Long-press home screen → Widgets → Remote Pad",
+            suppressPermissionDialog = suppressPermissionDialog,
+            retryAction = { suppress -> requestPinRemotePadWidgetInternal(suppress) },
+        ) { onTokenIssued ->
+            RemotePadWidgetProvider.requestPinWidget(app, onTokenIssued = onTokenIssued)
         }
     }
 
-    fun requestPinItemWidget(item: SavedItem) {
+    fun requestPinItemWidget(item: SavedItem) =
+        requestPinItemWidgetInternal(item, suppressPermissionDialog = false)
+
+    private fun requestPinItemWidgetInternal(item: SavedItem, suppressPermissionDialog: Boolean) {
+        val label = RemoteDisplayFormat.displayTitle(item.title, item.category)
+        executePinWidgetRequest(
+            label = label,
+            fallbackMessage = "Long-press home screen → Widgets → Remote Pad",
+            suppressPermissionDialog = suppressPermissionDialog,
+            retryAction = { suppress -> requestPinItemWidgetInternal(item, suppress) },
+        ) { onTokenIssued ->
+            RemotePadWidgetProvider.requestPinWidgetForItem(app, item, onTokenIssued = onTokenIssued)
+        }
+    }
+
+    fun requestPinSubGhzGroupWidget(group: SubGhzRemoteGroup) =
+        requestPinSubGhzGroupWidgetInternal(group, suppressPermissionDialog = false)
+
+    private fun requestPinSubGhzGroupWidgetInternal(
+        group: SubGhzRemoteGroup,
+        suppressPermissionDialog: Boolean,
+    ) {
+        val label = RemoteDisplayFormat.displayTitle(group.displayName, group.category)
+        executePinWidgetRequest(
+            label = label,
+            fallbackMessage = "Long-press home screen → Widgets → Remote Pad",
+            suppressPermissionDialog = suppressPermissionDialog,
+            retryAction = { suppress -> requestPinSubGhzGroupWidgetInternal(group, suppress) },
+        ) { onTokenIssued ->
+            RemotePadWidgetProvider.requestPinWidgetForSubGhzGroup(app, group, onTokenIssued = onTokenIssued)
+        }
+    }
+
+    fun dismissShortcutPermissionPrompt() {
+        awaitingShortcutPermissionReturn = false
+        pendingShortcutPinAction = null
+        _shortcutPermissionPrompt.value = null
+    }
+
+    fun onOpeningShortcutPermissions() {
+        awaitingShortcutPermissionReturn = true
+        _shortcutPermissionPrompt.value = null
+    }
+
+    private fun maybeRetryPendingShortcutPin() {
+        if (!awaitingShortcutPermissionReturn) return
+        awaitingShortcutPermissionReturn = false
+        val retry = pendingShortcutPinAction
+        pendingShortcutPinAction = null
+        if (retry == null) return
         viewModelScope.launch {
-            val launched = runCatching { RemotePadWidgetProvider.requestPinWidgetForItem(app, item) }
-                .getOrDefault(false)
-            if (!launched) {
-                emit("Long-press home screen → Widgets → Remote Pad")
+            val shouldRetry = withContext(Dispatchers.IO) {
+                when (HomeScreenWidgetPinHelper.detectLauncherFamily(app)) {
+                    HomeLauncherFamily.HYPEROS_MIUI ->
+                        HomeScreenWidgetPinHelper.checkMiuiShortcutPermission(app) == MiuiShortcutPermissionState.ALLOWED
+                    else -> true
+                }
+            }
+            if (shouldRetry) {
+                retry(true)
             }
         }
     }
 
-    fun requestPinSubGhzGroupWidget(group: SubGhzRemoteGroup) {
+    private fun executePinWidgetRequest(
+        label: String,
+        fallbackMessage: String,
+        suppressPermissionDialog: Boolean,
+        retryAction: (suppressPermissionDialog: Boolean) -> Unit,
+        perform: suspend (onTokenIssued: (String) -> Unit) -> WidgetPinOutcome,
+    ) {
         viewModelScope.launch {
-            val launched = runCatching { RemotePadWidgetProvider.requestPinWidgetForSubGhzGroup(app, group) }
-                .getOrDefault(false)
-            if (!launched) {
-                emit("Long-press home screen → Widgets → Remote Pad")
+            var issuedToken: String? = null
+            val outcome = runCatching {
+                perform { token ->
+                    issuedToken = token
+                    if (pinLabelsByToken.size > 16) pinLabelsByToken.clear()
+                    pinLabelsByToken[token] = label
+                }
+            }.getOrDefault(WidgetPinOutcome.UNSUPPORTED)
+            when (outcome) {
+                WidgetPinOutcome.CONFIRMED -> {
+                    issuedToken?.let { pinLabelsByToken.remove(it) }
+                    emit("Added $label to Home screen")
+                }
+                WidgetPinOutcome.LAUNCHED -> Unit
+                WidgetPinOutcome.PERMISSION_REQUIRED -> {
+                    issuedToken?.let { pinLabelsByToken.remove(it) }
+                    if (suppressPermissionDialog) {
+                        emit(fallbackMessage)
+                    } else {
+                        pendingShortcutPinAction = retryAction
+                        _shortcutPermissionPrompt.value = ShortcutPermissionPrompt(targetLabel = label)
+                    }
+                }
+                WidgetPinOutcome.UNSUPPORTED -> {
+                    issuedToken?.let { pinLabelsByToken.remove(it) }
+                    emit(fallbackMessage)
+                }
             }
         }
     }
