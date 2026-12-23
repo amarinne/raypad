@@ -197,7 +197,7 @@ fun AppScaffold(viewModel: MainViewModel) {
                 contentKey = { it.current },
                 transitionSpec = {
                     val forward = isForwardNavigation(initialState, targetState)
-                    if (forward) {
+                    val transform = if (forward) {
                         (slideInHorizontally(animationSpec = tween(180, easing = FastOutSlowInEasing)) { it / 6 } +
                             fadeIn(tween(150))) togetherWith
                             fadeOut(tween(110))
@@ -206,10 +206,13 @@ fun AppScaffold(viewModel: MainViewModel) {
                             (slideOutHorizontally(animationSpec = tween(170, easing = FastOutSlowInEasing)) { it / 6 } +
                                 fadeOut(tween(110)))
                     }
+                    transform using null
                 },
                 label = "route_transition",
             ) { stack ->
-                when (val route = stack.current) {
+                val route = stack.current
+                val isCurrentRoute = route == currentRoute
+                when (route) {
                     AppRoute.Devices -> RemotesTab(
                         viewModel = viewModel,
                         listState = devicesListState,
@@ -222,26 +225,31 @@ fun AppScaffold(viewModel: MainViewModel) {
                     is AppRoute.Remote -> RemoteRouteHost(
                         viewModel = viewModel,
                         itemId = route.itemId,
+                        isCurrentRoute = isCurrentRoute,
                     )
 
                     is AppRoute.Card -> CardRouteHost(
                         viewModel = viewModel,
                         itemId = route.itemId,
+                        isCurrentRoute = isCurrentRoute,
                     )
 
                     is AppRoute.RfidKey -> RfidKeyRouteHost(
                         viewModel = viewModel,
                         itemId = route.itemId,
+                        isCurrentRoute = isCurrentRoute,
                     )
 
                     is AppRoute.FlipperKey -> FlipperKeyRouteHost(
                         viewModel = viewModel,
                         itemId = route.itemId,
+                        isCurrentRoute = isCurrentRoute,
                     )
 
                     is AppRoute.Fob -> FobRouteHost(
                         viewModel = viewModel,
                         groupKey = route.groupKey,
+                        isCurrentRoute = isCurrentRoute,
                         onLaunchImport = {
                             runCatching { importLauncher.launch(arrayOf("*/*")) }
                                 .onFailure {
@@ -254,6 +262,7 @@ fun AppScaffold(viewModel: MainViewModel) {
                     AppRoute.FindRemote -> IrdbCatalogScreen(
                         viewModel = viewModel,
                         onBack = viewModel::navigateBack,
+                        isCurrentRoute = isCurrentRoute,
                     )
 
                     AppRoute.IdentifyRemote -> MatchTab(
@@ -369,10 +378,24 @@ private fun AppSubGhzTemplateDialogSlot(viewModel: MainViewModel) {
     )
 }
 
+internal fun shouldSyncRemoteRoute(
+    isCurrentRoute: Boolean,
+    hasBackingItem: Boolean,
+    hasMatchingActiveRemote: Boolean,
+): Boolean = isCurrentRoute && hasBackingItem && !hasMatchingActiveRemote
+
+internal fun resolveDisplayedRemoteDetail(
+    itemId: String,
+    activeRemote: ActiveRemoteDetail?,
+    lastRendered: ActiveRemoteDetail?,
+): ActiveRemoteDetail? =
+    activeRemote?.takeIf { it.item.id == itemId } ?: lastRendered?.takeIf { it.item.id == itemId }
+
 @Composable
 private fun RemoteRouteHost(
     viewModel: MainViewModel,
     itemId: String,
+    isCurrentRoute: Boolean,
 ) {
     val allItems by viewModel.items.collectAsState()
     val libraryLoaded by viewModel.initialLibraryLoaded.collectAsState()
@@ -380,15 +403,29 @@ private fun RemoteRouteHost(
     val activeRemote by viewModel.devices.activeRemote.collectAsState()
     val irTransport by viewModel.irTransportStatus.collectAsState()
     val irTxPulseCount by viewModel.irTxPulseCount.collectAsState()
-    val openRemote = activeRemote?.takeIf { it.item.id == itemId }
-    if (openRemote == null) {
-        LaunchedEffect(itemId, libraryLoaded, backingItem) {
-            if (backingItem != null) {
-                viewModel.devices.syncActiveRemoteForRoute(itemId)
-            } else if (libraryLoaded) {
-                viewModel.pruneOrphanedRoute(AppRoute.Remote(itemId))
-            }
+    val matchingActive = activeRemote?.takeIf { it.item.id == itemId }
+    val lastRenderedRef = remember(itemId) { arrayOfNulls<ActiveRemoteDetail>(1) }
+    if (matchingActive != null) {
+        lastRenderedRef[0] = matchingActive
+    }
+    val openRemote = resolveDisplayedRemoteDetail(itemId, activeRemote, lastRenderedRef[0])
+
+    LaunchedEffect(itemId, isCurrentRoute, libraryLoaded, backingItem, matchingActive != null) {
+        if (!isCurrentRoute) return@LaunchedEffect
+        if (shouldSyncRemoteRoute(
+                isCurrentRoute = isCurrentRoute,
+                hasBackingItem = backingItem != null,
+                hasMatchingActiveRemote = matchingActive != null,
+            )
+        ) {
+            viewModel.syncActiveRemoteForRoute(itemId)
+        } else if (backingItem == null && libraryLoaded) {
+            viewModel.pruneOrphanedRoute(AppRoute.Remote(itemId))
         }
+    }
+
+    if (openRemote == null) {
+        Box(modifier = Modifier.fillMaxSize())
         return
     }
     RemoteDetailScreen(
@@ -428,14 +465,21 @@ private fun RemoteRouteHost(
 private fun CardRouteHost(
     viewModel: MainViewModel,
     itemId: String,
+    isCurrentRoute: Boolean,
 ) {
     val allItems by viewModel.items.collectAsState()
     val libraryLoaded by viewModel.initialLibraryLoaded.collectAsState()
-    val item = remember(allItems, itemId) { allItems.firstOrNull { it.id == itemId } }
-    if (item == null) {
-        LaunchedEffect(itemId, libraryLoaded) {
-            if (libraryLoaded) viewModel.pruneOrphanedRoute(AppRoute.Card(itemId))
+    val liveItem = remember(allItems, itemId) { allItems.firstOrNull { it.id == itemId } }
+    val lastItemRef = remember(itemId) { arrayOfNulls<com.ez.flipperremote.model.SavedItem>(1) }
+    if (liveItem != null) lastItemRef[0] = liveItem
+    val item = liveItem ?: lastItemRef[0]
+    LaunchedEffect(itemId, isCurrentRoute, libraryLoaded, liveItem == null) {
+        if (isCurrentRoute && liveItem == null && libraryLoaded) {
+            viewModel.pruneOrphanedRoute(AppRoute.Card(itemId))
         }
+    }
+    if (item == null) {
+        Box(modifier = Modifier.fillMaxSize())
         return
     }
     val nfcCards by viewModel.devices.nfcCards.collectAsState()
@@ -475,14 +519,21 @@ private fun CardRouteHost(
 private fun RfidKeyRouteHost(
     viewModel: MainViewModel,
     itemId: String,
+    isCurrentRoute: Boolean,
 ) {
     val allItems by viewModel.items.collectAsState()
     val libraryLoaded by viewModel.initialLibraryLoaded.collectAsState()
-    val item = remember(allItems, itemId) { allItems.firstOrNull { it.id == itemId } }
-    if (item == null) {
-        LaunchedEffect(itemId, libraryLoaded) {
-            if (libraryLoaded) viewModel.pruneOrphanedRoute(AppRoute.RfidKey(itemId))
+    val liveItem = remember(allItems, itemId) { allItems.firstOrNull { it.id == itemId } }
+    val lastItemRef = remember(itemId) { arrayOfNulls<com.ez.flipperremote.model.SavedItem>(1) }
+    if (liveItem != null) lastItemRef[0] = liveItem
+    val item = liveItem ?: lastItemRef[0]
+    LaunchedEffect(itemId, isCurrentRoute, libraryLoaded, liveItem == null) {
+        if (isCurrentRoute && liveItem == null && libraryLoaded) {
+            viewModel.pruneOrphanedRoute(AppRoute.RfidKey(itemId))
         }
+    }
+    if (item == null) {
+        Box(modifier = Modifier.fillMaxSize())
         return
     }
     val rfidKeys by viewModel.devices.rfidKeys.collectAsState()
@@ -506,14 +557,21 @@ private fun RfidKeyRouteHost(
 private fun FlipperKeyRouteHost(
     viewModel: MainViewModel,
     itemId: String,
+    isCurrentRoute: Boolean,
 ) {
     val allItems by viewModel.items.collectAsState()
     val libraryLoaded by viewModel.initialLibraryLoaded.collectAsState()
-    val item = remember(allItems, itemId) { allItems.firstOrNull { it.id == itemId } }
-    if (item == null) {
-        LaunchedEffect(itemId, libraryLoaded) {
-            if (libraryLoaded) viewModel.pruneOrphanedRoute(AppRoute.FlipperKey(itemId))
+    val liveItem = remember(allItems, itemId) { allItems.firstOrNull { it.id == itemId } }
+    val lastItemRef = remember(itemId) { arrayOfNulls<com.ez.flipperremote.model.SavedItem>(1) }
+    if (liveItem != null) lastItemRef[0] = liveItem
+    val item = liveItem ?: lastItemRef[0]
+    LaunchedEffect(itemId, isCurrentRoute, libraryLoaded, liveItem == null) {
+        if (isCurrentRoute && liveItem == null && libraryLoaded) {
+            viewModel.pruneOrphanedRoute(AppRoute.FlipperKey(itemId))
         }
+    }
+    if (item == null) {
+        Box(modifier = Modifier.fillMaxSize())
         return
     }
     val subGhzGroups by viewModel.devices.subGhzGroups.collectAsState()
@@ -537,6 +595,7 @@ private fun FlipperKeyRouteHost(
 private fun FobRouteHost(
     viewModel: MainViewModel,
     groupKey: String,
+    isCurrentRoute: Boolean,
     onLaunchImport: () -> Unit,
 ) {
     val allItems by viewModel.items.collectAsState()
@@ -545,11 +604,17 @@ private fun FobRouteHost(
     val standaloneSubItems by viewModel.devices.standaloneSubGhzItems.collectAsState()
     val officialStatus by viewModel.officialStatus.collectAsState()
     val allSubItems = remember(allItems) { allItems.filter { it.kind == ItemKind.SUB_GHZ } }
-    val openGroup = remember(subGhzGroups, groupKey) { subGhzGroups.firstOrNull { it.groupKey == groupKey } }
-    if (openGroup == null) {
-        LaunchedEffect(groupKey, libraryLoaded) {
-            if (libraryLoaded) viewModel.pruneOrphanedRoute(AppRoute.Fob(groupKey))
+    val liveGroup = remember(subGhzGroups, groupKey) { subGhzGroups.firstOrNull { it.groupKey == groupKey } }
+    val lastGroupRef = remember(groupKey) { arrayOfNulls<com.ez.flipperremote.subghz.SubGhzRemoteGroup>(1) }
+    if (liveGroup != null) lastGroupRef[0] = liveGroup
+    val openGroup = liveGroup ?: lastGroupRef[0]
+    LaunchedEffect(groupKey, isCurrentRoute, libraryLoaded, liveGroup == null) {
+        if (isCurrentRoute && liveGroup == null && libraryLoaded) {
+            viewModel.pruneOrphanedRoute(AppRoute.Fob(groupKey))
         }
+    }
+    if (openGroup == null) {
+        Box(modifier = Modifier.fillMaxSize())
         return
     }
     SubGhzRemoteDetailScreen(

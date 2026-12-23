@@ -1,6 +1,7 @@
 package com.ez.flipperremote.catalog
 
 import com.ez.flipperremote.recovery.IrRecoveryEngine
+import java.util.Collections
 import java.util.Locale
 
 internal object IrdbQueryEngine {
@@ -62,8 +63,39 @@ internal object IrdbQueryEngine {
         "src", "source", "cached", "offline",
     )
 
+    private val EMPTY_PARSED_QUERY = ParsedCatalogQuery(raw = "")
+
     fun parseCatalogQuery(rawQuery: String): ParsedCatalogQuery {
-        if (rawQuery.isEmpty()) return ParsedCatalogQuery(raw = rawQuery)
+        val qLen = rawQuery.length
+        if (qLen == 0) return EMPTY_PARSED_QUERY
+        var start = 0
+        while (start < qLen && rawQuery[start].isWhitespace()) start++
+        if (start >= qLen) return ParsedCatalogQuery(raw = rawQuery)
+        var end = qLen
+        while (end > start && rawQuery[end - 1].isWhitespace()) end--
+        var hasSpecial = false
+        var hasInternalWs = false
+        for (i in start until end) {
+            val c = rawQuery[i]
+            if (c == ':' || c == '"') {
+                hasSpecial = true
+                break
+            }
+            if (c.isWhitespace()) hasInternalWs = true
+        }
+        if (!hasSpecial) {
+            if (!hasInternalWs) {
+                val slice = if (start == 0 && end == qLen) rawQuery else rawQuery.substring(start, end)
+                val tok = IrdbRemoteEntry.asciiLowercase(slice)
+                return ParsedCatalogQuery(raw = rawQuery, freeTokens = Collections.singletonList(tok))
+            }
+            val tokens = splitLowerTokens(rawQuery)
+            return if (tokens.isEmpty()) {
+                ParsedCatalogQuery(raw = rawQuery)
+            } else {
+                ParsedCatalogQuery(raw = rawQuery, freeTokens = tokens)
+            }
+        }
         val tokens = tokenizeQuotedQuery(rawQuery)
         if (tokens.isEmpty()) return ParsedCatalogQuery(raw = rawQuery)
 
@@ -297,16 +329,29 @@ internal object IrdbQueryEngine {
         return list ?: if (single != null) listOf(single) else emptyList()
     }
 
-    private fun scoreSingleToken(entry: IrdbRemoteEntry, tok: String): Int = when {
-        entry.brandLower.startsWith(tok) -> 50
-        IrdbRemoteEntry.startsWithLowerAscii(entry.model, tok) -> 45
-        IrdbRemoteEntry.listContainsLowerAscii(entry.fingerprints, tok) -> 40
-        entry.brandLower.contains(tok) -> 35
-        IrdbRemoteEntry.containsLowerAscii(entry.model, tok) -> 30
-        entry.sourceLower.contains(tok) -> 22
-        entry.categoryLower.contains(tok) -> 20
-        IrdbRemoteEntry.listContainsLowerAscii(entry.buttons, tok) -> 10
-        else -> 0
+    /**
+     * Fast-path scorer for a single non-aliased token (already guaranteed not in [searchAliases]).
+     */
+    internal fun scorePlainSingleToken(entry: IrdbRemoteEntry, tok: String): Int {
+        var s = scoreSingleToken(entry, tok)
+        if (s == 0) return 0
+        if (!entry.isConverted) s += 25
+        if (entry.isStatefulAcPreset) s += 18
+        return s
+    }
+
+    private fun scoreSingleToken(entry: IrdbRemoteEntry, tok: String): Int {
+        val bl = entry.brandLower
+        if (bl.startsWith(tok)) return 50
+        val model = entry.model
+        if (IrdbRemoteEntry.startsWithLowerAscii(model, tok)) return 45
+        if (IrdbRemoteEntry.listContainsLowerAscii(entry.fingerprints, tok)) return 40
+        if (bl.indexOf(tok, 1) >= 0) return 35
+        if (IrdbRemoteEntry.containsLowerAsciiFrom(model, tok, 1)) return 30
+        if (entry.sourceLower.contains(tok)) return 22
+        if (entry.categoryLower.contains(tok)) return 20
+        if (IrdbRemoteEntry.listContainsLowerAscii(entry.buttons, tok)) return 10
+        return 0
     }
 
     private fun equalsAsciiUpperSlice(s: String, start: Int, end: Int, upperTarget: String): Boolean {

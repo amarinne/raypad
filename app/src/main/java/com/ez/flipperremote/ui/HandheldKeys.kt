@@ -515,7 +515,7 @@ internal fun HeroPowerHaloKey(
 internal fun HardwareCircleKey(
     icon: ImageVector,
     label: String,
-    key: Any? = label,
+    key: IrSignal? = null,
     accentOrange: Boolean = false,
     size: Dp = 60.dp,
     onStartHold: () -> Unit,
@@ -562,7 +562,7 @@ internal fun HardwareCircleKey(
                 .background(Brush.verticalGradient(listOf(bgTop, bgBottom)))
                 .border(1.dp, borderColor, CircleShape)
                 .holdToRepeat(
-                    key = key,
+                    key = key ?: label,
                     onPressedChange = { pressed = it },
                     onStartHold = onStartHold,
                     onStopHold = onStopHold,

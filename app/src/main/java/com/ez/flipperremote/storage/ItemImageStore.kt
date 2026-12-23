@@ -18,6 +18,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
@@ -113,9 +116,19 @@ object ItemImageStore {
                         out.flush()
                         runCatching { out.fd.sync() }
                     }
-                    if (!tmp.renameTo(target)) {
-                        tmp.copyTo(target, overwrite = true)
-                        tmp.delete()
+                    try {
+                        Files.move(
+                            tmp.toPath(),
+                            target.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE,
+                        )
+                    } catch (_: AtomicMoveNotSupportedException) {
+                        Files.move(
+                            tmp.toPath(),
+                            target.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING,
+                        )
                     }
                 } catch (t: Throwable) {
                     runCatching { tmp.delete() }
@@ -214,18 +227,23 @@ object ItemImageStore {
         val src = decodeSampledBitmapFromFile(path, px * 2) ?: return null
         return try {
             val out = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(out)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-            val destRect = RectF(0f, 0f, px.toFloat(), px.toFloat())
-            canvas.drawRoundRect(destRect, cornerRadiusPx, cornerRadiusPx, paint)
-            paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+            try {
+                val canvas = Canvas(out)
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                val destRect = RectF(0f, 0f, px.toFloat(), px.toFloat())
+                canvas.drawRoundRect(destRect, cornerRadiusPx, cornerRadiusPx, paint)
+                paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
 
-            val side = min(src.width, src.height)
-            val left = (src.width - side) / 2
-            val top = (src.height - side) / 2
-            val srcRect = Rect(left, top, left + side, top + side)
-            canvas.drawBitmap(src, srcRect, destRect, paint)
-            out
+                val side = min(src.width, src.height)
+                val left = (src.width - side) / 2
+                val top = (src.height - side) / 2
+                val srcRect = Rect(left, top, left + side, top + side)
+                canvas.drawBitmap(src, srcRect, destRect, paint)
+                out
+            } catch (t: Throwable) {
+                out.recycle()
+                throw t
+            }
         } finally {
             src.recycle()
         }

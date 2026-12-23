@@ -24,6 +24,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -638,18 +639,29 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
         }
 
         val gatt = runCatching {
-            device.connectGatt(appContext, false, callback, BluetoothDevice.TRANSPORT_LE)
+            connectGattLe(device, callback)
         }.getOrNull() ?: return Result.failure(
             IllegalStateException("Could not connect to $label over Bluetooth"),
         )
 
-        val discovered = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { ready.await() }
-            ?: run {
-                closed.set(true)
-                runCatching { gatt.disconnect() }
-                runCatching { gatt.close() }
-                return Result.failure(IllegalStateException("Flipper Bluetooth connection timed out"))
-            }
+        val discovered = try {
+            withTimeoutOrNull(CONNECT_TIMEOUT_MS) { ready.await() }
+        } catch (e: CancellationException) {
+            closed.set(true)
+            runCatching { gatt.disconnect() }
+            runCatching { gatt.close() }
+            throw e
+        } catch (t: Throwable) {
+            closed.set(true)
+            runCatching { gatt.disconnect() }
+            runCatching { gatt.close() }
+            throw t
+        } ?: run {
+            closed.set(true)
+            runCatching { gatt.disconnect() }
+            runCatching { gatt.close() }
+            return Result.failure(IllegalStateException("Flipper Bluetooth connection timed out"))
+        }
 
         val session = discovered.getOrElse { err ->
             closed.set(true)
@@ -658,7 +670,15 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
             return Result.failure(err)
         }
 
-        val configured = session.configureNotificationsAndFlowControl()
+        val configured = try {
+            session.configureNotificationsAndFlowControl()
+        } catch (e: CancellationException) {
+            session.close()
+            throw e
+        } catch (t: Throwable) {
+            session.close()
+            throw t
+        }
         if (configured.isFailure) {
             session.close()
             return Result.failure(
@@ -668,6 +688,13 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
         }
         return Result.success(session)
     }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    private fun connectGattLe(
+        device: BluetoothDevice,
+        callback: BluetoothGattCallback,
+    ): BluetoothGatt? = device.connectGatt(appContext, false, callback, BluetoothDevice.TRANSPORT_LE)
 
     private class BleRpcSession(
         val deviceName: String,
@@ -810,7 +837,7 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
                 }
                 offset += chunkLen
                 if (enforceFlowControl) {
-                    remainingFlowBudget.value = (remainingFlowBudget.value - chunkLen).coerceAtLeast(0)
+                    deductFlowBudget(remainingFlowBudget, chunkLen)
                 }
             }
             return Result.success(Unit)
@@ -928,6 +955,12 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
             val trimmed = name?.trim().orEmpty()
             if (trimmed.isEmpty()) return false
             return trimmed.contains("flipper", ignoreCase = true)
+        }
+
+        internal fun deductFlowBudget(remainingFlowBudget: MutableStateFlow<Int>, chunkLen: Int) {
+            remainingFlowBudget.update { cur ->
+                if (cur < 0) cur else (cur - chunkLen).coerceAtLeast(0)
+            }
         }
 
         internal fun parseOverflowBufferSize(bytes: ByteArray?): Int? {

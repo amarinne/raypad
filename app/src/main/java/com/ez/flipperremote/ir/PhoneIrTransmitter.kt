@@ -89,6 +89,7 @@ class PhoneIrTransmitter private constructor(
             is IrEncodeResult.InvalidSignal ->
                 return Result.failure(IllegalArgumentException(res.reason))
         }
+        externalBackend?.awaitReady()
         if (!hasIrEmitter) {
             return Result.failure(IllegalStateException("No IR output available"))
         }
@@ -111,6 +112,7 @@ class PhoneIrTransmitter private constructor(
         if (!isValidBurst(burst)) {
             return Result.failure(IllegalArgumentException("Invalid IR burst parameters"))
         }
+        externalBackend?.awaitReady()
         if (!hasIrEmitter) {
             return Result.failure(IllegalStateException("No IR output available"))
         }
@@ -359,6 +361,7 @@ class PhoneIrTransmitter private constructor(
             return Result.failure(IllegalArgumentException("Invalid IR burst parameters"))
         }
         val ext = externalBackend
+        ext?.awaitReady()
         return if (ext != null && ext.shouldHandleTransmit(hasBuiltInIr)) {
             ext.transmit(burst, signal)
         } else {

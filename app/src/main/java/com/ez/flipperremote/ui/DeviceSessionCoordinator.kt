@@ -249,6 +249,7 @@ class DeviceSessionCoordinator(
 
     private val perRemoteAcStates = ConcurrentHashMap<String, AcState>()
     private val lastConfirmedAcStates = ConcurrentHashMap<String, AcState>()
+    private val remoteDetailLoadSeq = AtomicLong(0L)
     private var remoteDetailJob: Job? = null
     private var loadingRemoteItemId: String? = null
     private var nfcRefreshJob: Job? = null
@@ -327,6 +328,7 @@ class DeviceSessionCoordinator(
     private fun isLatestAcSeq(remoteId: String, seq: Long): Boolean = acSerializer.isLatestSeq(remoteId, seq)
 
     fun close() {
+        remoteDetailLoadSeq.incrementAndGet()
         remoteDetailJob?.cancel()
         remoteDetailJob = null
         loadingRemoteItemId = null
@@ -411,6 +413,7 @@ class DeviceSessionCoordinator(
 
     fun loadRemoteDetail(item: SavedItem) {
         remoteDetailJob?.cancel()
+        val seq = remoteDetailLoadSeq.incrementAndGet()
         loadingRemoteItemId = item.id
         remoteDetailJob = scope.launch {
             try {
@@ -427,7 +430,7 @@ class DeviceSessionCoordinator(
                 } else {
                     AcState()
                 }
-                if (!isActive) return@launch
+                if (!isActive || remoteDetailLoadSeq.get() != seq) return@launch
                 _activeRemote.value = ActiveRemoteDetail(
                     item = item,
                     signals = signals,
@@ -435,7 +438,7 @@ class DeviceSessionCoordinator(
                     acState = acState,
                 )
             } finally {
-                if (loadingRemoteItemId == item.id) {
+                if (remoteDetailLoadSeq.get() == seq) {
                     loadingRemoteItemId = null
                 }
             }
@@ -628,6 +631,9 @@ class DeviceSessionCoordinator(
                 updateCategory = updateCategory,
                 updateImage = img.updateImage,
             )
+            if (img.updateImage) {
+                item.imagePath?.let(ItemImageBitmapCache::evict)
+            }
             if (img.importError != null) {
                 emitError("Saved changes · ${img.importError}")
             } else {
@@ -656,6 +662,9 @@ class DeviceSessionCoordinator(
                 updateImage = img.updateImage,
             )
             if (updated) {
+                if (img.updateImage) {
+                    group.imagePath?.let(ItemImageBitmapCache::evict)
+                }
                 if (cleanNew != group.displayName) {
                     val candidateKey = "explicit:$cleanNew"
                     val (currentGroups, _) = syncSubGhzGroups(
@@ -731,6 +740,7 @@ class DeviceSessionCoordinator(
                 nfc.stopEmulation().onFailure { emitError(it.message ?: "Could not stop broadcast") }
             }
             if (_activeRemote.value?.item?.id == item.id || loadingRemoteItemId == item.id) {
+                remoteDetailLoadSeq.incrementAndGet()
                 remoteDetailJob?.cancel()
                 remoteDetailJob = null
                 loadingRemoteItemId = null

@@ -4,6 +4,7 @@ import com.ez.flipperremote.ac.AcProtocolFamily
 import com.ez.flipperremote.ac.AcState
 import com.ez.flipperremote.ac.StatefulAcEncoder
 import com.ez.flipperremote.ir.IrSignal
+import java.util.Collections
 import java.util.Locale
 import kotlin.math.min
 
@@ -119,21 +120,37 @@ object IrSignalMatcher {
         } else {
             null
         }
+        val allQueryCmdsDistinctMod64 = cmdBlooms != null && java.lang.Long.bitCount(queryCmdBloom) == total
         val fastParsedBatch = if (!anyHasRaw) buildFastParsedMatchBatch(analyzed) else null
+        val exactHitsMaskScratch = if (fastParsedBatch != null) LongArray(4) else null
+        val compatHitsMaskScratch = if (fastParsedBatch != null) LongArray(4) else null
+
+        val rawEntryMasks = if (anyHasRaw && lookup != null) lookup.rawPrefilterMasks() else null
+        val rawBitMasks = if (anyHasRaw) {
+            LongArray(total) { i -> analyzed[i].rawSignature?.let { CatalogLookupIndex.queryRawBitMask(it.bitCount) } ?: 0L }
+        } else {
+            null
+        }
+        val rawHdrMasks = if (anyHasRaw) {
+            LongArray(total) { i -> analyzed[i].rawSignature?.let { CatalogLookupIndex.queryRawHdrMask(it.hdrMark100) } ?: 0L }
+        } else {
+            null
+        }
 
         fun considerEntry(entryIdx: Int) {
             val entry = entries[entryIdx]
             if (sourceFilter != null && entry.sourceId != sourceFilter) return
             if (!categoryFilter.isNullOrBlank() && entry.category != categoryFilter) return
-            // If top-K is already full of entries with >= 1 exact button hit, any entry whose
-            // 64-bit command Bloom mask has zero overlap with queried commands cannot enter top-K.
+            // Exact upper-bound pruning via 64-bit command Bloom mask when top-K is already full.
             if (cmdBlooms != null && topSize == kCap && topExact[kCap - 1] > 0) {
-                if ((cmdBlooms[entryIdx] and queryCmdBloom) == 0L) return
+                val overlap = cmdBlooms[entryIdx] and queryCmdBloom
+                if (overlap == 0L) return
+                if (allQueryCmdsDistinctMod64 && java.lang.Long.bitCount(overlap) < topExact[kCap - 1]) return
             }
             val matchedOk = if (fastParsedBatch != null) {
-                scoreRemoteFastParsed(entry, fastParsedBatch, scratch)
+                scoreRemoteFastParsed(entry, fastParsedBatch, exactHitsMaskScratch!!, compatHitsMaskScratch!!, scratch)
             } else {
-                scoreRemoteInto(entry, analyzed, scratch)
+                scoreRemoteInto(entry, entryIdx, analyzed, rawEntryMasks, rawBitMasks, rawHdrMasks, scratch)
             }
             if (!matchedOk) return
             val score = scratch[0]
@@ -179,8 +196,10 @@ object IrSignalMatcher {
         if (lookup != null) {
             val postingLists = ArrayList<IntArray>(analyzed.size * 3 + 3)
             var rawEncMask = 0
+            var anyHasParsed = false
             for (item in analyzed) {
                 item.parsedKey?.let { pk ->
+                    anyHasParsed = true
                     val compatible = lookup.postingListsForCompatiblePa(pk)
                     for (c in compatible.indices) addUniqueRef(postingLists, compatible[c])
                 }
@@ -202,7 +221,18 @@ object IrSignalMatcher {
             }
             if (postingLists.size == 1) {
                 val arr = postingLists[0]
-                for (k in arr.indices) considerEntry(arr[k])
+                if (!anyHasParsed && total == 1 && rawEntryMasks != null) {
+                    val qb = rawBitMasks!![0]
+                    val qh = rawHdrMasks!![0]
+                    for (k in arr.indices) {
+                        val idx = arr[k]
+                        val em = rawEntryMasks[idx]
+                        if ((em and qb) == 0L || (em and qh) == 0L) continue
+                        considerEntry(idx)
+                    }
+                } else {
+                    for (k in arr.indices) considerEntry(arr[k])
+                }
             } else if (postingLists.size > 1) {
                 val seen = BooleanArray(entries.size)
                 for (p in postingLists.indices) {
@@ -297,21 +327,33 @@ object IrSignalMatcher {
     private fun scoreRemoteFastParsed(
         entry: IrdbRemoteEntry,
         batch: FastParsedMatchBatch,
+        exactHitsMask: LongArray,
+        compatHitsMask: LongArray,
         out: IntArray,
     ): Boolean {
         val groups = entry.commandGroups
         if (groups.isEmpty()) return false
         var hasExactPa = false
         var hasCompatPa = false
-        val exactHitsMask = LongArray(4)
-        val compatHitsMask = LongArray(4)
         for (g in groups.indices) {
             val grp = groups[g]
             if (grp.protocolAddress == batch.pa) {
-                hasExactPa = true
+                if (!hasExactPa) {
+                    hasExactPa = true
+                    exactHitsMask[0] = 0L
+                    exactHitsMask[1] = 0L
+                    exactHitsMask[2] = 0L
+                    exactHitsMask[3] = 0L
+                }
                 grp.collectByteCommandHits(batch.cmdMask, exactHitsMask)
             } else if (isNecCompatible(batch.sampleKey, grp.protocolAddress)) {
-                hasCompatPa = true
+                if (!hasCompatPa) {
+                    hasCompatPa = true
+                    compatHitsMask[0] = 0L
+                    compatHitsMask[1] = 0L
+                    compatHitsMask[2] = 0L
+                    compatHitsMask[3] = 0L
+                }
                 grp.collectByteCommandHits(batch.cmdMask, compatHitsMask)
             }
         }
@@ -325,11 +367,11 @@ object IrSignalMatcher {
             val word = b ushr 6
             val bit = 1L shl (b and 63)
             when {
-                (exactHitsMask[word] and bit) != 0L -> {
+                hasExactPa && (exactHitsMask[word] and bit) != 0L -> {
                     score += 100
                     exactHits++
                 }
-                (compatHitsMask[word] and bit) != 0L -> {
+                hasCompatPa && (compatHitsMask[word] and bit) != 0L -> {
                     score += 78
                     exactHits++
                 }
@@ -415,8 +457,12 @@ object IrSignalMatcher {
 
         // Build required 64-bit command Bloom mask for parsed-only queries
         var requiredCmdBloom = 0L
+        var anyRawQuery = false
         for (item in analyzedQueries) {
-            if (item.rawSignature != null) continue
+            if (item.rawSignature != null) {
+                anyRawQuery = true
+                continue
+            }
             val pk = item.parsedKey ?: continue
             if (pk.commandHex.length >= 2) {
                 val b = ParsedCommandKey.parseHexByte(pk.commandHex, 0)
@@ -426,6 +472,21 @@ object IrSignalMatcher {
 
         val allRawHits = ArrayList<SignalPivotMatch>(min(256, entries.size))
         val lookup = CatalogLookupIndex.forEntries(entries)
+        val rawEntryMasks = if (anyRawQuery && lookup != null) lookup.rawPrefilterMasks() else null
+        val rawBitMasks = if (anyRawQuery) {
+            LongArray(analyzedQueries.size) { i ->
+                analyzedQueries[i].rawSignature?.let { CatalogLookupIndex.queryRawBitMask(it.bitCount) } ?: 0L
+            }
+        } else {
+            null
+        }
+        val rawHdrMasks = if (anyRawQuery) {
+            LongArray(analyzedQueries.size) { i ->
+                analyzedQueries[i].rawSignature?.let { CatalogLookupIndex.queryRawHdrMask(it.hdrMark100) } ?: 0L
+            }
+        } else {
+            null
+        }
         if (lookup != null) {
             val cmdBlooms = if (requiredCmdBloom != 0L) lookup.cmdBloomMasks() else null
             var bestLists: List<IntArray>? = null
@@ -461,7 +522,11 @@ object IrSignalMatcher {
                     val entry = entries[idx]
                     if (excludeUniqueKey != null && entry.uniqueKey == excludeUniqueKey) return
                     if (sourceFilter != null && entry.sourceId != sourceFilter) return
-                    scorePivotEntry(entry, queries, analyzedQueries, queryCodeLabels, siblingList, fastSiblingBatch, hitMaskScratch)?.let(allRawHits::add)
+                    scorePivotEntry(
+                        entry, idx, queries, analyzedQueries, queryCodeLabels,
+                        siblingList, fastSiblingBatch, hitMaskScratch,
+                        rawEntryMasks, rawBitMasks, rawHdrMasks,
+                    )?.let(allRawHits::add)
                 }
                 if (bestLists.size == 1) {
                     val arr = bestLists[0]
@@ -480,52 +545,75 @@ object IrSignalMatcher {
                 }
             }
         } else {
-            for (entry in entries) {
+            for (i in entries.indices) {
+                val entry = entries[i]
                 if (excludeUniqueKey != null && entry.uniqueKey == excludeUniqueKey) continue
                 if (sourceFilter != null && entry.sourceId != sourceFilter) continue
-                scorePivotEntry(entry, queries, analyzedQueries, queryCodeLabels, siblingList, fastSiblingBatch, hitMaskScratch)?.let(allRawHits::add)
+                scorePivotEntry(
+                    entry, i, queries, analyzedQueries, queryCodeLabels,
+                    siblingList, fastSiblingBatch, hitMaskScratch,
+                    null, rawBitMasks, rawHdrMasks,
+                )?.let(allRawHits::add)
             }
         }
 
         val dedupedAll = deduplicatePivotMatches(allRawHits)
-        val catCountMap = HashMap<String, Int>(16)
-        for (m in dedupedAll) {
-            val c = m.entry.category
-            catCountMap[c] = (catCountMap[c] ?: 0) + 1
+        val catCountMap = HashMap<String, IntArray>(16)
+        for (i in dedupedAll.indices) {
+            val c = dedupedAll[i].entry.category
+            val box = catCountMap[c]
+            if (box == null) catCountMap[c] = intArrayOf(1) else box[0]++
         }
-        val categoryCounts = catCountMap.entries
-            .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
-            .map { it.key to it.value }
+        val categoryCounts = ArrayList<Pair<String, Int>>(catCountMap.size)
+        for ((k, v) in catCountMap) categoryCounts.add(k to v[0])
+        categoryCounts.sortWith(
+            Comparator { a, b ->
+                val vc = b.second - a.second
+                if (vc != 0) vc else a.first.compareTo(b.first)
+            }
+        )
 
-        val inCategory = if (categoryFilter.isNullOrBlank()) {
-            dedupedAll
+        val inCategory: ArrayList<SignalPivotMatch>
+        if (categoryFilter.isNullOrBlank()) {
+            inCategory = dedupedAll
         } else {
-            dedupedAll.filter { it.entry.category == categoryFilter }
+            inCategory = ArrayList(dedupedAll.size)
+            for (i in dedupedAll.indices) {
+                val m = dedupedAll[i]
+                if (m.entry.category == categoryFilter) inCategory.add(m)
+            }
         }
 
         val roleCountArr = IntArray(ButtonRole.entries.size)
-        for (m in inCategory) roleCountArr[m.primaryRole.ordinal]++
+        for (i in inCategory.indices) roleCountArr[inCategory[i].primaryRole.ordinal]++
         val roleCounts = ArrayList<Pair<ButtonRole, Int>>(8)
         for (role in ButtonRole.entries) {
             if (role == ButtonRole.OTHER) continue
             val c = roleCountArr[role.ordinal]
             if (c > 0) roleCounts.add(role to c)
         }
-        roleCounts.sortWith(compareByDescending<Pair<ButtonRole, Int>> { it.second }.thenBy { it.first.ordinal })
-
-        val filtered = if (roleFilter != null) inCategory.filter { it.primaryRole == roleFilter } else inCategory
-        val sorted = filtered.sortedWith(
-            compareByDescending<SignalPivotMatch> { it.score }
-                .thenByDescending { it.siblingOverlapCount }
-                .thenBy { it.entry.isConverted }
-                .thenBy { it.entry.sourceId }
-                .thenBy { it.entry.brandLower }
-                .thenBy { it.entry.modelLower },
+        roleCounts.sortWith(
+            Comparator { a, b ->
+                val vc = b.second - a.second
+                if (vc != 0) vc else a.first.ordinal - b.first.ordinal
+            }
         )
+
+        val filtered = if (roleFilter != null) {
+            val list = ArrayList<SignalPivotMatch>(inCategory.size)
+            for (i in inCategory.indices) {
+                val m = inCategory[i]
+                if (m.primaryRole == roleFilter) list.add(m)
+            }
+            list
+        } else {
+            inCategory
+        }
+        filtered.sortWith(PIVOT_MATCH_COMPARATOR)
 
         return SignalPivotReport(
             analyzedQueries = analyzedQueries,
-            matches = sorted.take(limit),
+            matches = if (filtered.size <= limit) filtered else filtered.subList(0, limit),
             categoryCounts = categoryCounts,
             roleCounts = roleCounts,
             totalCategoryMatches = inCategory.size,
@@ -601,21 +689,36 @@ object IrSignalMatcher {
         return FastSiblingBatch(pa, firstPk, mask)
     }
 
+    private val PIVOT_MATCH_COMPARATOR = Comparator<SignalPivotMatch> { a, b ->
+        if (a.score != b.score) return@Comparator b.score - a.score
+        if (a.siblingOverlapCount != b.siblingOverlapCount) return@Comparator b.siblingOverlapCount - a.siblingOverlapCount
+        if (a.entry.isConverted != b.entry.isConverted) return@Comparator if (a.entry.isConverted) 1 else -1
+        if (a.entry.sourceId != b.entry.sourceId) return@Comparator a.entry.sourceId - b.entry.sourceId
+        val br = a.entry.brandLower.compareTo(b.entry.brandLower)
+        if (br != 0) br else a.entry.modelLower.compareTo(b.entry.modelLower)
+    }
+
     private fun scorePivotEntry(
         entry: IrdbRemoteEntry,
+        entryIdx: Int,
         queries: List<ButtonSignalQuery>,
         analyzedQueries: List<AnalyzedSignal>,
         queryCodeLabels: List<String>,
         siblings: List<AnalyzedSignal>,
         fastSiblings: FastSiblingBatch?,
         hitMaskScratch: LongArray?,
+        rawEntryMasks: LongArray?,
+        rawBitMasks: LongArray?,
+        rawHdrMasks: LongArray?,
     ): SignalPivotMatch? {
-        var parsedRaws: List<Pair<String, RawWaveformSignature>>? = null
+        var parsedRaws: Array<RawWaveformSignature>? = null
         var hasSeparateOffCached: Boolean? = null
+        var singleMapping: MatchedButtonMapping? = null
         var mappings: ArrayList<MatchedButtonMapping>? = null
         var totalScore = 0
+        val qSize = queries.size
 
-        for (i in queries.indices) {
+        for (i in 0 until qSize) {
             val query = queries[i]
             val item = analyzedQueries[i]
             var bestScore = 0
@@ -628,15 +731,13 @@ object IrSignalMatcher {
                 for (g in groups.indices) {
                     val grp = groups[g]
                     if (grp.protocolAddress == pk.protocolAddress) {
-                        val btns = grp.findButtonsIfContainsCommand(pk.commandHex)
-                            ?: if (altCmd != null) grp.findButtonsIfContainsCommand(altCmd) else null
+                        val btns = grp.findButtonsIfContainsCommand(pk.commandHex, altCmd)
                         if (btns != null && 100 > bestScore) {
                             bestScore = 100
                             bestNames = btns
                         }
                     } else if (isNecCompatible(pk, grp.protocolAddress)) {
-                        val btns = grp.findButtonsIfContainsCommand(pk.commandHex)
-                            ?: if (altCmd != null) grp.findButtonsIfContainsCommand(altCmd) else null
+                        val btns = grp.findButtonsIfContainsCommand(pk.commandHex, altCmd)
                         if (btns != null && 82 > bestScore) {
                             bestScore = 82
                             bestNames = btns
@@ -647,15 +748,20 @@ object IrSignalMatcher {
 
             val capRaw = item.rawSignature
             if (capRaw != null && bestScore < 95 && entry.hasRawSignatures) {
-                val raws = parsedRaws ?: entry.rawSignatures.mapNotNull { rawStr ->
-                    RawWaveformSignature.parse(rawStr)?.let { rawStr to it }
-                }.also { parsedRaws = it }
-
-                for ((rawStr, cand) in raws) {
-                    val rawScore = IrRawWaveformCodec.compareRawSignatures(capRaw, cand, allowHeaderPrefixMatch = false)
-                    if (rawScore >= 84 && rawScore > bestScore) {
-                        bestScore = rawScore
-                        bestNames = entry.rawSignatureButtons[rawStr].orEmpty()
+                val canMatchRaw = if (rawEntryMasks != null) {
+                    val em = rawEntryMasks[entryIdx]
+                    (em and rawBitMasks!![i]) != 0L && (em and rawHdrMasks!![i]) != 0L
+                } else {
+                    true
+                }
+                if (canMatchRaw) {
+                    val raws = parsedRaws ?: entry.parsedRawSignatures.also { parsedRaws = it }
+                    for (r in raws.indices) {
+                        val rawScore = IrRawWaveformCodec.compareRawSignatures(capRaw, raws[r], allowHeaderPrefixMatch = false)
+                        if (rawScore >= 84 && rawScore > bestScore) {
+                            bestScore = rawScore
+                            bestNames = entry.rawSignatureButtonsAt(r)
+                        }
                     }
                 }
             }
@@ -675,16 +781,19 @@ object IrSignalMatcher {
                     else -> 0
                 }
             }
-            val list = mappings ?: ArrayList<MatchedButtonMapping>(queries.size).also { mappings = it }
-            list.add(
-                MatchedButtonMapping(
-                    sourceButtonName = query.sourceButtonName,
-                    signalCodeLabel = queryCodeLabels[i],
-                    candidateButtonNames = bestNames,
-                    candidateRole = role,
-                    matchScore = bestScore,
-                ),
+            val mapping = MatchedButtonMapping(
+                sourceButtonName = query.sourceButtonName,
+                signalCodeLabel = queryCodeLabels[i],
+                candidateButtonNames = bestNames,
+                candidateRole = role,
+                matchScore = bestScore,
             )
+            if (qSize == 1) {
+                singleMapping = mapping
+            } else {
+                val list = mappings ?: ArrayList<MatchedButtonMapping>(qSize).also { mappings = it }
+                list.add(mapping)
+            }
         }
 
         var siblingHits = 0
@@ -717,10 +826,15 @@ object IrSignalMatcher {
         if (!entry.isConverted) totalScore += 14
         if (entry.sourceId == IrdbRemoteEntry.SOURCE_MI_REMOTE) totalScore += 4
 
+        val matchedList = when {
+            singleMapping != null -> Collections.singletonList(singleMapping)
+            mappings != null -> mappings
+            else -> emptyList()
+        }
         return SignalPivotMatch(
             entry = entry,
             score = totalScore,
-            matchedButtons = mappings ?: emptyList(),
+            matchedButtons = matchedList,
             siblingOverlapCount = siblingHits,
             totalSiblingCount = siblings.size,
         )
@@ -729,39 +843,38 @@ object IrSignalMatcher {
     private fun entryContainsExactSignal(
         entry: IrdbRemoteEntry,
         item: AnalyzedSignal,
-        cachedRaws: List<Pair<String, RawWaveformSignature>>?,
+        cachedRaws: Array<RawWaveformSignature>?,
     ): Boolean {
         val pk = item.parsedKey
         if (pk != null && entry.commandGroups.isNotEmpty()) {
             val altCmd = pk.necAlternateCommandHex
             for (grp in entry.commandGroups) {
-                if (grp.protocolAddress == pk.protocolAddress &&
-                    (grp.containsCommand(pk.commandHex) || (altCmd != null && grp.containsCommand(altCmd)))
-                ) return true
-                if (isNecCompatible(pk, grp.protocolAddress) &&
-                    (grp.containsCommand(pk.commandHex) || (altCmd != null && grp.containsCommand(altCmd)))
-                ) return true
+                if (grp.protocolAddress == pk.protocolAddress && grp.containsCommand(pk.commandHex, altCmd)) return true
+                if (isNecCompatible(pk, grp.protocolAddress) && grp.containsCommand(pk.commandHex, altCmd)) return true
             }
         }
         val capRaw = item.rawSignature
         if (capRaw != null && entry.hasRawSignatures) {
-            val raws = cachedRaws ?: entry.rawSignatures.mapNotNull { rawStr ->
-                RawWaveformSignature.parse(rawStr)?.let { rawStr to it }
-            }
-            for ((_, cand) in raws) {
-                if (IrRawWaveformCodec.compareRawSignatures(capRaw, cand, allowHeaderPrefixMatch = false) >= 84) return true
+            val raws = cachedRaws ?: entry.parsedRawSignatures
+            for (r in raws.indices) {
+                if (IrRawWaveformCodec.compareRawSignatures(capRaw, raws[r], allowHeaderPrefixMatch = false) >= 84) return true
             }
         }
         return false
     }
 
-    private fun deduplicatePivotMatches(matches: List<SignalPivotMatch>): List<SignalPivotMatch> {
+    private fun deduplicatePivotMatches(matches: ArrayList<SignalPivotMatch>): ArrayList<SignalPivotMatch> {
         if (matches.size <= 1) return matches
-        val byKey = LinkedHashMap<String, SignalPivotMatch>(matches.size)
-        for (m in matches) {
+        val byKey = LinkedHashMap<String, SignalPivotMatch>(matches.size * 2)
+        val keyBuf = StringBuilder(64)
+        for (i in matches.indices) {
+            val m = matches[i]
             val e = m.entry
-            val normModel = normalizeModelForDedup(e.brandLower, e.modelLower)
-            val key = "${e.category}|${e.brandLower}|$normModel|${m.primaryRole.name}"
+            keyBuf.setLength(0)
+            keyBuf.append(e.category).append('|').append(e.brandLower).append('|')
+            appendNormalizedModel(keyBuf, e.brandLower, e.modelLower)
+            keyBuf.append('|').append(m.primaryRole.name)
+            val key = keyBuf.toString()
             val existing = byKey[key]
             if (existing == null) {
                 byKey[key] = m
@@ -776,32 +889,35 @@ object IrSignalMatcher {
                 byKey[key] = winner.copy(alternateSources = alts)
             }
         }
-        return byKey.values.toList()
+        return ArrayList(byKey.values)
     }
 
-    private fun normalizeModelForDedup(brandLower: String, modelLower: String): String {
+    private fun appendNormalizedModel(sb: StringBuilder, brandLower: String, modelLower: String) {
         val start = if (brandLower.isNotEmpty() && modelLower.startsWith(brandLower)) brandLower.length else 0
-        val stripped = filterAlnum(modelLower, start)
-        return stripped.ifEmpty { if (start > 0) filterAlnum(modelLower, 0) else "" }
+        val before = sb.length
+        appendAlnum(sb, modelLower, start)
+        if (sb.length == before && start > 0) {
+            appendAlnum(sb, modelLower, 0)
+        }
     }
 
-    private fun filterAlnum(s: String, start: Int): String {
+    private fun appendAlnum(sb: StringBuilder, s: String, start: Int) {
         val len = s.length
-        if (start >= len) return ""
-        val out = CharArray(len - start)
-        var n = 0
         for (i in start until len) {
             val c = s[i]
             if (c in 'a'..'z' || c in '0'..'9' || (c.code >= 128 && c.isLetterOrDigit())) {
-                out[n++] = c
+                sb.append(c)
             }
         }
-        return if (n == 0) "" else String(out, 0, n)
     }
 
     private fun scoreRemoteInto(
         entry: IrdbRemoteEntry,
+        entryIdx: Int,
         analyzed: List<AnalyzedSignal>,
+        rawEntryMasks: LongArray?,
+        rawBitMasks: LongArray?,
+        rawHdrMasks: LongArray?,
         out: IntArray,
     ): Boolean {
         var score = 0
@@ -810,7 +926,7 @@ object IrSignalMatcher {
         var rawHits = 0
         var matchedCaptured = 0
 
-        var parsedRawSigs: List<RawWaveformSignature>? = null
+        var parsedRawSigs: Array<RawWaveformSignature>? = null
 
         for (i in analyzed.indices) {
             val item = analyzed[i]
@@ -826,7 +942,7 @@ object IrSignalMatcher {
                 for (g in groups.indices) {
                     val grp = groups[g]
                     if (grp.protocolAddress == pk.protocolAddress) {
-                        if (grp.containsCommand(pk.commandHex) || (altCmd != null && grp.containsCommand(altCmd))) {
+                        if (grp.containsCommand(pk.commandHex, altCmd)) {
                             if (100 > bestForThisSignal) bestForThisSignal = 100
                             wasExact = true
                         } else {
@@ -834,7 +950,7 @@ object IrSignalMatcher {
                             wasPa = true
                         }
                     } else if (isNecCompatible(pk, grp.protocolAddress)) {
-                        if (grp.containsCommand(pk.commandHex) || (altCmd != null && grp.containsCommand(altCmd))) {
+                        if (grp.containsCommand(pk.commandHex, altCmd)) {
                             if (78 > bestForThisSignal) bestForThisSignal = 78
                             wasExact = true
                         } else {
@@ -847,15 +963,23 @@ object IrSignalMatcher {
 
             val capRaw = item.rawSignature
             if (capRaw != null && bestForThisSignal < 95 && entry.hasRawSignatures) {
-                val entryRaws = parsedRawSigs ?: entry.rawSignatures.mapNotNull(RawWaveformSignature::parse).also {
-                    parsedRawSigs = it
+                val canMatchRaw = if (rawEntryMasks != null) {
+                    val em = rawEntryMasks[entryIdx]
+                    (em and rawBitMasks!![i]) != 0L && (em and rawHdrMasks!![i]) != 0L
+                } else {
+                    true
                 }
-                for (r in entryRaws.indices) {
-                    val rawScore = IrRawWaveformCodec.compareRawSignatures(capRaw, entryRaws[r])
-                    if (rawScore > bestForThisSignal) {
-                        bestForThisSignal = rawScore
-                        wasRaw = true
-                        if (rawScore >= 90) wasExact = true
+                if (canMatchRaw) {
+                    val entryRaws = parsedRawSigs ?: entry.parsedRawSignatures.also {
+                        parsedRawSigs = it
+                    }
+                    for (r in entryRaws.indices) {
+                        val rawScore = IrRawWaveformCodec.compareRawSignatures(capRaw, entryRaws[r])
+                        if (rawScore > bestForThisSignal) {
+                            bestForThisSignal = rawScore
+                            wasRaw = true
+                            if (rawScore >= 90) wasExact = true
+                        }
                     }
                 }
             }

@@ -13,6 +13,15 @@ internal object IrdbCatalogAnalytics {
         "Cable Boxes", "Streaming Devices", "DVD Players", "Cameras",
     ).withIndex().associate { it.value to it.index }
 
+    private val CATEGORY_SUMMARY_COMPARATOR = Comparator<IrdbCategorySummary> { a, b ->
+        if (a.isConverted != b.isConverted) return@Comparator if (a.isConverted) 1 else -1
+        val oa = curatedCategoryOrderMap[a.name] ?: Int.MAX_VALUE
+        val ob = curatedCategoryOrderMap[b.name] ?: Int.MAX_VALUE
+        if (oa != ob) return@Comparator oa.compareTo(ob)
+        if (a.remoteCount != b.remoteCount) return@Comparator b.remoteCount.compareTo(a.remoteCount)
+        a.name.lowercase(Locale.ROOT).compareTo(b.name.lowercase(Locale.ROOT))
+    }
+
     fun summarizeCategories(
         entries: List<IrdbRemoteEntry>,
         dedupMirrors: Boolean = false,
@@ -25,40 +34,84 @@ internal object IrdbCatalogAnalytics {
             val names = table.names
             val postings = table.postings
             val converted = table.isConverted
-            val out = ArrayList<IrdbCategorySummary>(names.size)
-            for (c in names.indices) {
+            val catCount = names.size
+            if (!dedupMirrors && sourceId == null) {
+                val cachedCounts = IntArray(catCount)
+                val entryCatIdx = table.entryCatIndex
+                val n = entries.size
+                for (i in 0 until n) {
+                    if (isCached(entries[i])) cachedCounts[entryCatIdx[i].toInt()]++
+                }
+                val out = ArrayList<IrdbCategorySummary>(catCount)
+                for (c in 0 until catCount) {
+                    out.add(IrdbCategorySummary(names[c], postings[c].size, cachedCounts[c], converted[c]))
+                }
+                return out
+            }
+            if (!dedupMirrors && sourceId != null) {
+                val srcArr = lookup.entriesForSource(sourceId)
+                val totalCounts = IntArray(catCount)
+                val cachedCounts = IntArray(catCount)
+                val entryCatIdx = table.entryCatIndex
+                for (k in srcArr.indices) {
+                    val idx = srcArr[k]
+                    val cIdx = entryCatIdx[idx].toInt()
+                    totalCounts[cIdx]++
+                    if (isCached(entries[idx])) cachedCounts[cIdx]++
+                }
+                val out = ArrayList<IrdbCategorySummary>(catCount)
+                for (c in 0 until catCount) {
+                    val cnt = totalCounts[c]
+                    if (cnt > 0) out.add(IrdbCategorySummary(names[c], cnt, cachedCounts[c], converted[c]))
+                }
+                out.sortWith(CATEGORY_SUMMARY_COMPARATOR)
+                return out
+            }
+            // dedupMirrors == true: O(1) stamped IntArray dedup over dense mirrorGroupIds
+            val mgTable = lookup.mirrorGroupTable(includeConverted = true)
+            val groupIds = mgTable.groupIds
+            val seenStamp = IntArray(mgTable.groupCount)
+            var stamp = 0
+            val out = ArrayList<IrdbCategorySummary>(catCount)
+            for (c in 0 until catCount) {
                 val arr = postings[c]
                 var cached = 0
-                val uniqueCount = if (dedupMirrors && arr.size > 1) {
-                    countUniqueInCategory(entries, arr, sourceId) { e -> if (isCached(e)) cached++ }
-                } else if (sourceId != null) {
-                    var matched = 0
+                val uniqueCount: Int
+                if (arr.size > 1) {
+                    stamp++
+                    var unique = 0
                     for (k in arr.indices) {
-                        val e = entries[arr[k]]
-                        if (e.sourceId != sourceId) continue
-                        matched++
+                        val idx = arr[k]
+                        val e = entries[idx]
+                        if (sourceId != null && e.sourceId != sourceId) continue
                         if (isCached(e)) cached++
+                        val mg = groupIds[idx]
+                        if (mg < 0) {
+                            unique++
+                        } else if (seenStamp[mg] != stamp) {
+                            seenStamp[mg] = stamp
+                            unique++
+                        }
                     }
-                    matched
+                    uniqueCount = unique
+                } else if (arr.size == 1) {
+                    val e = entries[arr[0]]
+                    if (sourceId != null && e.sourceId != sourceId) {
+                        uniqueCount = 0
+                    } else {
+                        if (isCached(e)) cached = 1
+                        uniqueCount = 1
+                    }
                 } else {
-                    for (k in arr.indices) {
-                        if (isCached(entries[arr[k]])) cached++
-                    }
-                    arr.size
+                    uniqueCount = 0
                 }
                 if (sourceId != null && uniqueCount == 0) continue
                 out.add(IrdbCategorySummary(names[c], uniqueCount, cached, converted[c]))
             }
-            if (dedupMirrors || sourceId != null) {
-                out.sortWith(
-                    compareBy<IrdbCategorySummary> { it.isConverted }
-                        .thenBy { curatedCategoryOrderMap[it.name] ?: Int.MAX_VALUE }
-                        .thenByDescending { it.remoteCount }
-                        .thenBy { it.name.lowercase(Locale.ROOT) }
-                )
-            }
+            out.sortWith(CATEGORY_SUMMARY_COMPARATOR)
             return out
         }
+
         val countsByCat = HashMap<String, IntArray>(64)
         val seenMirrors = if (dedupMirrors) HashSet<Pair<Long, Long>>(entries.size) else null
         for (i in entries.indices) {
@@ -74,105 +127,190 @@ internal object IrdbCatalogAnalytics {
         for ((name, c) in countsByCat) {
             list.add(IrdbCategorySummary(name, c[0], c[1], name.startsWith(CONVERTED_PREFIX)))
         }
-        list.sortWith(
-            compareBy<IrdbCategorySummary> { it.isConverted }
-                .thenBy { curatedCategoryOrderMap[it.name] ?: Int.MAX_VALUE }
-                .thenByDescending { it.remoteCount }
-                .thenBy { it.name.lowercase(Locale.ROOT) }
-        )
+        list.sortWith(CATEGORY_SUMMARY_COMPARATOR)
         return list
     }
 
-    private inline fun countUniqueInCategory(
-        entries: List<IrdbRemoteEntry>,
-        arr: IntArray,
-        sourceId: Int?,
-        onEntry: (IrdbRemoteEntry) -> Unit,
-    ): Int {
-        val cap = nextPow2(arr.size * 2)
-        val mask = cap - 1
-        val used = BooleanArray(cap)
-        val loArr = LongArray(cap)
-        val hiArr = LongArray(cap)
-        var unique = 0
-        for (k in arr.indices) {
-            val e = entries[arr[k]]
-            if (sourceId != null && e.sourceId != sourceId) continue
-            onEntry(e)
-            if (!IrdbMirrorDigest.ensureMirrorDigest(e)) {
-                unique++
-                continue
-            }
-            val lo = e.mirrorDigestLo
-            val hi = e.mirrorDigestHi
-            var slot = (lo xor (lo ushr 32) xor hi).toInt() and mask
-            while (true) {
-                if (!used[slot]) {
-                    used[slot] = true
-                    loArr[slot] = lo
-                    hiArr[slot] = hi
-                    unique++
-                    break
-                }
-                if (loArr[slot] == lo && hiArr[slot] == hi) break
-                slot = (slot + 1) and mask
-            }
-        }
-        return unique
-    }
+    /**
+     * Flat open-addressed brand aggregator with O(1) dense `mirrorGroupIds` dedup when available
+     * (with an exact packed-Long fallback set for rare cross-brand mirror clones so `(brand, digest)`
+     * deduplication semantics remain 100% bit-identical).
+     */
+    private class BrandAggregator(
+        estimatedEntries: Int,
+        private val dedupMirrors: Boolean,
+        mgTable: CatalogLookupIndex.MirrorGroupTable?,
+    ) {
+        private val initBrands = if (estimatedEntries > 2048) 2048 else 256
+        private var mapCap = nextPow2(initBrands * 2)
+        private var mapMask = mapCap - 1
+        private var mapKeys = arrayOfNulls<String>(mapCap)
+        private var mapHashes = IntArray(mapCap)
+        private var mapIds = IntArray(mapCap)
 
-    private class BrandAggregator(estimatedEntries: Int, private val dedupMirrors: Boolean) {
-        private val initBrands = if (estimatedEntries > 2048) 4096 else 256
-        private val brandIdMap = HashMap<String, Int>(initBrands * 2)
         private var brandNames = arrayOfNulls<String>(initBrands)
+        private var brandLowers = arrayOfNulls<String>(initBrands)
         private var rawCounts = IntArray(initBrands)
         private var uniqueCounts = IntArray(initBrands)
         private var brandCount = 0
 
-        private var setCap = if (dedupMirrors) nextPow2(estimatedEntries * 2).coerceAtMost(32_768) else 0
+        // Fast dense mirrorGroupId owner tracking:
+        // 0 = unseen, >0 = seen by single brand (bId + 1), -1 = seen by multiple brands (use multiBrandSet)
+        private val groupIds: IntArray? = if (dedupMirrors) mgTable?.groupIds else null
+        private val groupOwner: IntArray = if (dedupMirrors && mgTable != null) IntArray(mgTable.groupCount) else EMPTY_INT_ARRAY
+        private var multiCap = 0
+        private var multiMask = 0
+        private var multiSize = 0
+        private var multiKeys = EMPTY_LONG_ARRAY
+
+        // Fallback 128-bit digest table when mgTable == null (entry lists < 64)
+        private val useFallbackDigest = dedupMirrors && mgTable == null
+        private var setCap = if (useFallbackDigest) nextPow2(estimatedEntries * 2).coerceAtMost(32_768) else 0
         private var setMask = setCap - 1
         private var setSize = 0
-        private var setBrand = if (dedupMirrors) IntArray(setCap) { -1 } else EMPTY_INT_ARRAY
-        private var setLo = if (dedupMirrors) LongArray(setCap) else EMPTY_LONG_ARRAY
-        private var setHi = if (dedupMirrors) LongArray(setCap) else EMPTY_LONG_ARRAY
+        private var setBrandPlusOne = if (useFallbackDigest) IntArray(setCap) else EMPTY_INT_ARRAY
+        private var setLo = if (useFallbackDigest) LongArray(setCap) else EMPTY_LONG_ARRAY
+        private var setHi = if (useFallbackDigest) LongArray(setCap) else EMPTY_LONG_ARRAY
 
-        fun add(e: IrdbRemoteEntry) {
+        fun add(e: IrdbRemoteEntry, entryIdx: Int) {
             if (e.isStatefulAcPreset) return
             val brand = e.brand
-            var bId = brandIdMap[brand]
-            if (bId == null) {
+            val h = brand.hashCode()
+            var slot = (h xor (h ushr 16)) and mapMask
+            var bId = -1
+            while (true) {
+                val existing = mapKeys[slot]
+                if (existing == null) break
+                if (existing === brand || (mapHashes[slot] == h && existing == brand)) {
+                    bId = mapIds[slot]
+                    break
+                }
+                slot = (slot + 1) and mapMask
+            }
+            if (bId < 0) {
                 bId = brandCount++
-                brandIdMap[brand] = bId
+                if (brandCount * 2 >= mapCap) {
+                    growBrandMap()
+                    slot = (h xor (h ushr 16)) and mapMask
+                    while (mapKeys[slot] != null) slot = (slot + 1) and mapMask
+                }
+                mapKeys[slot] = brand
+                mapHashes[slot] = h
+                mapIds[slot] = bId
                 if (bId >= rawCounts.size) {
                     val newLen = rawCounts.size shl 1
                     brandNames = brandNames.copyOf(newLen)
+                    brandLowers = brandLowers.copyOf(newLen)
                     rawCounts = rawCounts.copyOf(newLen)
                     uniqueCounts = uniqueCounts.copyOf(newLen)
                 }
                 brandNames[bId] = brand
+                brandLowers[bId] = e.brandLower
             }
             rawCounts[bId]++
-            if (!dedupMirrors || !IrdbMirrorDigest.ensureMirrorDigest(e)) {
+            if (!dedupMirrors) {
                 uniqueCounts[bId]++
-            } else if (insertBrandDigest(bId, e.mirrorDigestLo, e.mirrorDigestHi)) {
+                return
+            }
+            val gIds = groupIds
+            if (gIds != null) {
+                val mg = gIds[entryIdx]
+                if (mg < 0) {
+                    uniqueCounts[bId]++
+                } else {
+                    val bIdPlusOne = bId + 1
+                    val prev = groupOwner[mg]
+                    if (prev == 0) {
+                        groupOwner[mg] = bIdPlusOne
+                        uniqueCounts[bId]++
+                    } else if (prev != bIdPlusOne) {
+                        if (prev > 0) {
+                            insertMultiBrandGroup(prev, mg)
+                            groupOwner[mg] = -1
+                        }
+                        if (insertMultiBrandGroup(bIdPlusOne, mg)) {
+                            uniqueCounts[bId]++
+                        }
+                    }
+                }
+            } else if (!IrdbMirrorDigest.ensureMirrorDigest(e) ||
+                insertBrandDigest(bId + 1, e.mirrorDigestLo, e.mirrorDigestHi)
+            ) {
                 uniqueCounts[bId]++
             }
         }
 
-        private fun insertBrandDigest(bId: Int, lo: Long, hi: Long): Boolean {
+        private fun insertMultiBrandGroup(bIdPlusOne: Int, mg: Int): Boolean {
+            val key = (bIdPlusOne.toLong() shl 32) or (mg.toLong() and 0xFFFFFFFFL)
+            if (multiCap == 0) {
+                multiCap = 256
+                multiMask = 255
+                multiKeys = LongArray(256)
+            } else if ((multiSize + 1) * 2 >= multiCap) {
+                val newCap = multiCap shl 1
+                val newMask = newCap - 1
+                val nKeys = LongArray(newCap)
+                for (s in 0 until multiCap) {
+                    val k = multiKeys[s]
+                    if (k != 0L) {
+                        var ns = (k xor (k ushr 32)).toInt() * -1640531527 ushr 16 and newMask
+                        while (nKeys[ns] != 0L) ns = (ns + 1) and newMask
+                        nKeys[ns] = k
+                    }
+                }
+                multiCap = newCap
+                multiMask = newMask
+                multiKeys = nKeys
+            }
+            var slot = (key xor (key ushr 32)).toInt() * -1640531527 ushr 16 and multiMask
+            while (true) {
+                val cur = multiKeys[slot]
+                if (cur == 0L) {
+                    multiKeys[slot] = key
+                    multiSize++
+                    return true
+                }
+                if (cur == key) return false
+                slot = (slot + 1) and multiMask
+            }
+        }
+
+        private fun growBrandMap() {
+            val newCap = mapCap shl 1
+            val newMask = newCap - 1
+            val nKeys = arrayOfNulls<String>(newCap)
+            val nHashes = IntArray(newCap)
+            val nIds = IntArray(newCap)
+            for (s in 0 until mapCap) {
+                val k = mapKeys[s] ?: continue
+                val h = mapHashes[s]
+                var slot = (h xor (h ushr 16)) and newMask
+                while (nKeys[slot] != null) slot = (slot + 1) and newMask
+                nKeys[slot] = k
+                nHashes[slot] = h
+                nIds[slot] = mapIds[s]
+            }
+            mapCap = newCap
+            mapMask = newMask
+            mapKeys = nKeys
+            mapHashes = nHashes
+            mapIds = nIds
+        }
+
+        private fun insertBrandDigest(bIdPlusOne: Int, lo: Long, hi: Long): Boolean {
             if ((setSize + 1) * 2 >= setCap) {
                 val newCap = setCap shl 1
                 val newMask = newCap - 1
-                val nBrand = IntArray(newCap) { -1 }
+                val nBrand = IntArray(newCap)
                 val nLo = LongArray(newCap)
                 val nHi = LongArray(newCap)
                 for (s in 0 until setCap) {
-                    val oldB = setBrand[s]
-                    if (oldB >= 0) {
+                    val oldB = setBrandPlusOne[s]
+                    if (oldB != 0) {
                         val oLo = setLo[s]
                         val oHi = setHi[s]
                         var slot = (oLo xor (oLo ushr 32) xor oHi xor (oldB.toLong() * 0x9E3779B9L)).toInt() and newMask
-                        while (nBrand[slot] >= 0) slot = (slot + 1) and newMask
+                        while (nBrand[slot] != 0) slot = (slot + 1) and newMask
                         nBrand[slot] = oldB
                         nLo[slot] = oLo
                         nHi[slot] = oHi
@@ -180,35 +318,89 @@ internal object IrdbCatalogAnalytics {
                 }
                 setCap = newCap
                 setMask = newMask
-                setBrand = nBrand
+                setBrandPlusOne = nBrand
                 setLo = nLo
                 setHi = nHi
             }
-            var slot = (lo xor (lo ushr 32) xor hi xor (bId.toLong() * 0x9E3779B9L)).toInt() and setMask
+            var slot = (lo xor (lo ushr 32) xor hi xor (bIdPlusOne.toLong() * 0x9E3779B9L)).toInt() and setMask
             while (true) {
-                val curB = setBrand[slot]
-                if (curB < 0) {
-                    setBrand[slot] = bId
+                val curB = setBrandPlusOne[slot]
+                if (curB == 0) {
+                    setBrandPlusOne[slot] = bIdPlusOne
                     setLo[slot] = lo
                     setHi[slot] = hi
                     setSize++
                     return true
                 }
-                if (curB == bId && setLo[slot] == lo && setHi[slot] == hi) return false
+                if (curB == bIdPlusOne && setLo[slot] == lo && setHi[slot] == hi) return false
                 slot = (slot + 1) and setMask
             }
         }
 
         fun finish(): List<CatalogBrandSummary> {
-            val out = ArrayList<CatalogBrandSummary>(brandCount)
-            for (bId in 0 until brandCount) {
+            val n = brandCount
+            if (n == 0) return emptyList()
+            val order = IntArray(n) { it }
+            sortBrandOrder(order, 0, n - 1)
+            val out = ArrayList<CatalogBrandSummary>(n)
+            for (i in 0 until n) {
+                val bId = order[i]
                 out.add(CatalogBrandSummary(brandNames[bId]!!, uniqueCounts[bId], rawCounts[bId], false))
             }
-            out.sortWith(
-                compareByDescending<CatalogBrandSummary> { it.uniqueCount }
-                    .thenBy { IrdbRemoteEntry.asciiLowercase(it.brand) }
-            )
             return out
+        }
+
+        private fun compareBrandIds(a: Int, b: Int): Int {
+            val ucA = uniqueCounts[a]
+            val ucB = uniqueCounts[b]
+            if (ucA != ucB) return if (ucA > ucB) -1 else 1
+            val cmp = brandLowers[a]!!.compareTo(brandLowers[b]!!)
+            return if (cmp != 0) cmp else a - b
+        }
+
+        private fun sortBrandOrder(order: IntArray, lo0: Int, hi0: Int) {
+            var lo = lo0
+            var hi = hi0
+            while (hi - lo > 16) {
+                val mid = (lo + hi) ushr 1
+                if (compareBrandIds(order[mid], order[lo]) < 0) swap(order, lo, mid)
+                if (compareBrandIds(order[hi], order[lo]) < 0) swap(order, lo, hi)
+                if (compareBrandIds(order[hi], order[mid]) < 0) swap(order, mid, hi)
+                val pivot = order[mid]
+                var i = lo
+                var j = hi
+                while (i <= j) {
+                    while (compareBrandIds(order[i], pivot) < 0) i++
+                    while (compareBrandIds(order[j], pivot) > 0) j--
+                    if (i <= j) {
+                        swap(order, i, j)
+                        i++
+                        j--
+                    }
+                }
+                if (j - lo < hi - i) {
+                    if (lo < j) sortBrandOrder(order, lo, j)
+                    lo = i
+                } else {
+                    if (i < hi) sortBrandOrder(order, i, hi)
+                    hi = j
+                }
+            }
+            for (i in lo + 1..hi) {
+                val key = order[i]
+                var j = i - 1
+                while (j >= lo && compareBrandIds(key, order[j]) < 0) {
+                    order[j + 1] = order[j]
+                    j--
+                }
+                order[j + 1] = key
+            }
+        }
+
+        private fun swap(arr: IntArray, i: Int, j: Int) {
+            val t = arr[i]
+            arr[i] = arr[j]
+            arr[j] = t
         }
     }
 
@@ -232,24 +424,39 @@ internal object IrdbCatalogAnalytics {
             lookup.getCachedDefaultBrands(effectiveIncludeConverted, dedupMirrors)?.let { return it }
         }
 
-        val estimatedEntries = if (lookup != null && catFilter != null) lookup.entriesForCategory(catFilter).size else entries.size
-        val agg = BrandAggregator(estimatedEntries, dedupMirrors)
+        val mgTable = if (dedupMirrors && lookup != null) lookup.mirrorGroupTable(effectiveIncludeConverted) else null
+        val estimatedEntries = when {
+            lookup != null && catFilter != null -> lookup.entriesForCategory(catFilter).size
+            lookup != null && sourceId != null -> lookup.entriesForSource(sourceId).size
+            else -> entries.size
+        }
+        val agg = BrandAggregator(estimatedEntries, dedupMirrors, mgTable)
 
         if (lookup != null && catFilter != null) {
             val arr = lookup.entriesForCategory(catFilter)
             for (k in arr.indices) {
-                val e = entries[arr[k]]
+                val idx = arr[k]
+                val e = entries[idx]
                 if (sourceId != null && e.sourceId != sourceId) continue
-                if (effectiveIncludeConverted || !e.isConverted) agg.add(e)
+                if (effectiveIncludeConverted || !e.isConverted) agg.add(e, idx)
             }
         } else if (lookup != null && catGroup != null) {
             for (c in catGroup) {
                 val arr = lookup.entriesForCategory(c)
                 for (k in arr.indices) {
-                    val e = entries[arr[k]]
+                    val idx = arr[k]
+                    val e = entries[idx]
                     if (sourceId != null && e.sourceId != sourceId) continue
-                    if (effectiveIncludeConverted || !e.isConverted) agg.add(e)
+                    if (effectiveIncludeConverted || !e.isConverted) agg.add(e, idx)
                 }
+            }
+        } else if (lookup != null && sourceId != null) {
+            val arr = lookup.entriesForSource(sourceId)
+            for (k in arr.indices) {
+                val idx = arr[k]
+                val e = entries[idx]
+                if (!effectiveIncludeConverted && e.isConverted) continue
+                agg.add(e, idx)
             }
         } else {
             for (i in entries.indices) {
@@ -258,7 +465,7 @@ internal object IrdbCatalogAnalytics {
                 if (!effectiveIncludeConverted && e.isConverted) continue
                 if (catFilter != null && e.category != catFilter) continue
                 if (catGroup != null && e.category !in catGroup) continue
-                agg.add(e)
+                agg.add(e, i)
             }
         }
 
@@ -325,8 +532,7 @@ internal object IrdbCatalogAnalytics {
                     }
                     val entry = entries[idx]
                     if (excludePath != null && entry.path == excludePath) continue
-                    val overlap = hits
-                    if (overlap > 0) topSize = offerSibling(entries, topIdx, topOverlap, topSize, kCap, idx, entry, overlap)
+                    if (hits > 0) topSize = offerSibling(entries, topIdx, topOverlap, topSize, kCap, idx, entry, hits)
                 }
             } else {
                 val seen = BooleanArray(entries.size)

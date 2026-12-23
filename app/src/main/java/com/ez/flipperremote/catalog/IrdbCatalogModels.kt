@@ -56,8 +56,10 @@ class ParsedCommandGroup private constructor(
     val commandButtons: Map<String, List<String>>
         get() = _commandButtons ?: parseButtonsOnly().also { _commandButtons = it }
 
-    internal fun containsCommand(cmd: String): Boolean {
-        _commands?.let { return cmd in it }
+    internal fun containsCommand(cmd: String, altCmd: String? = null): Boolean {
+        _commands?.let { cmds ->
+            return cmd in cmds || (altCmd != null && altCmd in cmds)
+        }
         val csv = rawCmdsCsv ?: return false
         val len = csv.length
         val cmdLen = cmd.length
@@ -66,10 +68,17 @@ class ParsedCommandGroup private constructor(
         var pos = 0
         if (cmdLen == 2) {
             val c1 = cmd[1]
+            val checkAlt4 = altCmd != null && altCmd.length == 4 && altCmd[0] == c0 && altCmd[1] == c1
+            val a2 = if (checkAlt4) altCmd[2] else '\u0000'
+            val a3 = if (checkAlt4) altCmd[3] else '\u0000'
             while (pos < len) {
                 if (pos + 2 <= len && csv[pos] == c0 && csv[pos + 1] == c1) {
                     val after = pos + 2
                     if (after == len || csv[after] == ',' || csv[after] == '@') return true
+                    if (checkAlt4 && pos + 4 <= len && csv[after] == a2 && csv[after + 1] == a3) {
+                        val after4 = pos + 4
+                        if (after4 == len || csv[after4] == ',' || csv[after4] == '@') return true
+                    }
                 }
                 val comma = csv.indexOf(',', pos)
                 if (comma < 0) return false
@@ -77,10 +86,17 @@ class ParsedCommandGroup private constructor(
             }
             return false
         }
+        val checkAlt2 = altCmd != null && altCmd.length == 2 && cmdLen == 4 && altCmd[0] == c0 && altCmd[1] == cmd[1]
         while (pos < len) {
-            if (pos + cmdLen <= len && csv[pos] == c0 && csv.regionMatches(pos, cmd, 0, cmdLen)) {
-                val after = pos + cmdLen
-                if (after == len || csv[after] == ',' || csv[after] == '@') return true
+            if (pos + 2 <= len && csv[pos] == c0) {
+                if (pos + cmdLen <= len && csv.regionMatches(pos, cmd, 0, cmdLen)) {
+                    val after = pos + cmdLen
+                    if (after == len || csv[after] == ',' || csv[after] == '@') return true
+                }
+                if (checkAlt2 && csv[pos + 1] == altCmd[1]) {
+                    val after2 = pos + 2
+                    if (after2 == len || csv[after2] == ',' || csv[after2] == '@') return true
+                }
             }
             val comma = csv.indexOf(',', pos)
             if (comma < 0) return false
@@ -101,23 +117,28 @@ class ParsedCommandGroup private constructor(
             val len = csv.length
             var pos = 0
             while (pos < len) {
-                var comma = csv.indexOf(',', pos)
-                if (comma < 0) comma = len
-                var cmdEnd = comma
-                for (i in pos until comma) {
-                    if (csv[i] == '@') {
-                        cmdEnd = i
-                        break
-                    }
-                }
-                val cmdLen = cmdEnd - pos
+                val p2 = pos + 2
                 var b = -1
-                if (cmdLen == 2) {
+                val nextPos: Int
+                if (p2 <= len && (p2 == len || csv[p2] == ',' || csv[p2] == '@')) {
                     b = ParsedCommandKey.parseHexByte(csv, pos)
-                } else if (allowInvertedNecCmd && cmdLen == 4) {
-                    val b2 = ParsedCommandKey.parseHexByte(csv, pos)
-                    val b3 = ParsedCommandKey.parseHexByte(csv, pos + 2)
-                    if (b2 >= 0 && b3 >= 0 && (b2 xor b3) == 0xFF) b = b2
+                    nextPos = when {
+                        p2 == len -> len
+                        csv[p2] == ',' -> p2 + 1
+                        else -> {
+                            val comma = csv.indexOf(',', p2 + 1)
+                            if (comma < 0) len else comma + 1
+                        }
+                    }
+                } else {
+                    val comma = csv.indexOf(',', pos).let { if (it < 0) len else it }
+                    val p4 = pos + 4
+                    if (allowInvertedNecCmd && p4 <= comma && (p4 == comma || csv[p4] == '@')) {
+                        val b2 = ParsedCommandKey.parseHexByte(csv, pos)
+                        val b3 = ParsedCommandKey.parseHexByte(csv, pos + 2)
+                        if (b2 >= 0 && b3 >= 0 && (b2 xor b3) == 0xFF) b = b2
+                    }
+                    nextPos = if (comma < len) comma + 1 else len
                 }
                 if (b >= 0) {
                     val word = b ushr 6
@@ -126,7 +147,7 @@ class ParsedCommandGroup private constructor(
                         hitMask[word] = hitMask[word] or bit
                     }
                 }
-                pos = comma + 1
+                pos = nextPos
             }
             return
         }
@@ -150,12 +171,16 @@ class ParsedCommandGroup private constructor(
     }
 
     /**
-     * Single-pass combined membership + button lookup.
-     * Returns `null` if [cmd] is NOT in this group; returns the (possibly empty) button list if present.
+     * Single-pass combined membership + button lookup, optionally checking an NEC alternate
+     * command representation (`altCmd`, sharing the same first 2 hex chars) in the same scan.
+     * Prefers [cmd] over [altCmd] if both are present in the group.
+     * Returns `null` if neither command is in this group.
      */
-    internal fun findButtonsIfContainsCommand(cmd: String): List<String>? {
+    internal fun findButtonsIfContainsCommand(cmd: String, altCmd: String? = null): List<String>? {
         _commands?.let { cmds ->
-            return if (cmd in cmds) commandButtons[cmd].orEmpty() else null
+            if (cmd in cmds) return commandButtons[cmd].orEmpty()
+            if (altCmd != null && altCmd in cmds) return commandButtons[altCmd].orEmpty()
+            return null
         }
         val csv = rawCmdsCsv ?: return null
         val len = csv.length
@@ -163,23 +188,86 @@ class ParsedCommandGroup private constructor(
         if (len == 0 || cmdLen == 0) return null
         val c0 = cmd[0]
         var pos = 0
+        var altFound = false
+        var altAtStart = -1
+        var altAtEnd = -1
+        if (cmdLen == 2) {
+            val c1 = cmd[1]
+            val checkAlt4 = altCmd != null && altCmd.length == 4 && altCmd[0] == c0 && altCmd[1] == c1
+            val a2 = if (checkAlt4) altCmd[2] else '\u0000'
+            val a3 = if (checkAlt4) altCmd[3] else '\u0000'
+            while (pos < len) {
+                if (pos + 2 <= len && csv[pos] == c0 && csv[pos + 1] == c1) {
+                    val after = pos + 2
+                    if (after == len || csv[after] == ',') return emptyList()
+                    if (csv[after] == '@') {
+                        val buttons = ownerButtons
+                        if (buttons.isNullOrEmpty()) return emptyList()
+                        val comma = csv.indexOf(',', after + 1).let { if (it < 0) len else it }
+                        return IrdbIndexEngine.resolveButtonIndicesSlice(csv, after + 1, comma, buttons)
+                    }
+                    if (!altFound && checkAlt4 && pos + 4 <= len && csv[after] == a2 && csv[after + 1] == a3) {
+                        val after4 = pos + 4
+                        if (after4 == len || csv[after4] == ',') {
+                            altFound = true
+                        } else if (csv[after4] == '@') {
+                            altFound = true
+                            altAtStart = after4 + 1
+                            val comma = csv.indexOf(',', after4 + 1).let { if (it < 0) len else it }
+                            altAtEnd = comma
+                            pos = if (comma < len) comma + 1 else len
+                            continue
+                        }
+                    }
+                }
+                val comma = csv.indexOf(',', pos)
+                if (comma < 0) break
+                pos = comma + 1
+            }
+            if (!altFound) return null
+            val buttons = ownerButtons
+            return if (altAtStart >= 0 && !buttons.isNullOrEmpty()) {
+                IrdbIndexEngine.resolveButtonIndicesSlice(csv, altAtStart, altAtEnd, buttons)
+            } else {
+                emptyList()
+            }
+        }
+        val checkAlt2 = altCmd != null && altCmd.length == 2 && cmdLen == 4 && altCmd[0] == c0 && altCmd[1] == cmd[1]
         while (pos < len) {
             val comma = csv.indexOf(',', pos).let { if (it < 0) len else it }
-            if (pos + cmdLen <= comma && csv[pos] == c0 && csv.regionMatches(pos, cmd, 0, cmdLen)) {
-                val after = pos + cmdLen
-                if (after == comma) return emptyList()
-                if (csv[after] == '@') {
-                    val buttons = ownerButtons
-                    return if (buttons.isNullOrEmpty()) {
-                        emptyList()
-                    } else {
-                        IrdbIndexEngine.resolveButtonIndicesSlice(csv, after + 1, comma, buttons)
+            if (pos + 2 <= comma && csv[pos] == c0) {
+                if (pos + cmdLen <= comma && csv.regionMatches(pos, cmd, 0, cmdLen)) {
+                    val after = pos + cmdLen
+                    if (after == comma) return emptyList()
+                    if (csv[after] == '@') {
+                        val buttons = ownerButtons
+                        return if (buttons.isNullOrEmpty()) {
+                            emptyList()
+                        } else {
+                            IrdbIndexEngine.resolveButtonIndicesSlice(csv, after + 1, comma, buttons)
+                        }
+                    }
+                } else if (!altFound && checkAlt2 && csv[pos + 1] == altCmd[1]) {
+                    val after2 = pos + 2
+                    if (after2 == comma) {
+                        altFound = true
+                    } else if (csv[after2] == '@') {
+                        altFound = true
+                        altAtStart = after2 + 1
+                        altAtEnd = comma
                     }
                 }
             }
+            if (comma >= len) break
             pos = comma + 1
         }
-        return null
+        if (!altFound) return null
+        val buttons = ownerButtons
+        return if (altAtStart >= 0 && !buttons.isNullOrEmpty()) {
+            IrdbIndexEngine.resolveButtonIndicesSlice(csv, altAtStart, altAtEnd, buttons)
+        } else {
+            emptyList()
+        }
     }
 
     /**
@@ -338,17 +426,94 @@ data class IrdbRemoteEntry(
     @Volatile
     internal var mirrorDigestState: Byte = 0
 
+    internal fun initMirrorDigest(lo: Long, hi: Long) {
+        mirrorDigestLo = lo
+        mirrorDigestHi = hi
+        mirrorDigestState = 2
+    }
+
+    internal fun copyMirrorDigestFrom(other: IrdbRemoteEntry) {
+        val state = other.mirrorDigestState
+        if (state == 2.toByte()) {
+            mirrorDigestLo = other.mirrorDigestLo
+            mirrorDigestHi = other.mirrorDigestHi
+            mirrorDigestState = 2
+        } else if (state == 1.toByte()) {
+            mirrorDigestState = 1
+        }
+    }
+
     @Volatile
     private var _rawSignatures: List<String>? = null
 
     @Volatile
     private var _rawSignatureButtons: Map<String, List<String>>? = explicitRawSignatureButtons
 
+    @Volatile
+    private var _parsedRawSigs: Array<RawWaveformSignature>? = null
+
+    @Volatile
+    private var _parsedRawTokenIndices: IntArray? = null
+
     val rawSignatures: List<String>
         get() = _rawSignatures ?: buildRawSignatures().also { _rawSignatures = it }
 
     val rawSignatureButtons: Map<String, List<String>>
         get() = _rawSignatureButtons ?: buildRawSignatureButtons().also { _rawSignatureButtons = it }
+
+    internal val parsedRawSignatures: Array<RawWaveformSignature>
+        get() = _parsedRawSigs ?: buildParsedRawSignatures()
+
+    private fun buildParsedRawSignatures(): Array<RawWaveformSignature> {
+        val toks = rawSigTokens
+        val n = toks.size
+        if (n == 0) {
+            _parsedRawSigs = EMPTY_PARSED_RAW_SIGS
+            return EMPTY_PARSED_RAW_SIGS
+        }
+        val tmp = arrayOfNulls<RawWaveformSignature>(n)
+        var idxMap: IntArray? = null
+        var count = 0
+        for (i in 0 until n) {
+            val parsed = RawWaveformSignature.parseToken(toks[i])
+            if (parsed != null) {
+                tmp[count] = parsed
+                if (idxMap != null) {
+                    idxMap[count] = i
+                } else if (count != i) {
+                    val map = IntArray(n)
+                    for (k in 0 until count) map[k] = k
+                    map[count] = i
+                    idxMap = map
+                }
+                count++
+            }
+        }
+        val result = if (count == 0) {
+            EMPTY_PARSED_RAW_SIGS
+        } else {
+            @Suppress("UNCHECKED_CAST")
+            (if (count == n) tmp else tmp.copyOf(count)) as Array<RawWaveformSignature>
+        }
+        if (idxMap != null) {
+            _parsedRawTokenIndices = if (count == idxMap.size) idxMap else idxMap.copyOf(count)
+        }
+        _parsedRawSigs = result
+        return result
+    }
+
+    internal fun rawSignatureButtonsAt(parsedIdx: Int): List<String> {
+        val tokIdx = _parsedRawTokenIndices?.get(parsedIdx) ?: parsedIdx
+        val tok = rawSigTokens[tokIdx]
+        val at = tok.indexOf('@')
+        if (explicitRawSignatureButtons != null) {
+            val key = if (at > 0) tok.substring(0, at) else tok
+            return explicitRawSignatureButtons[key].orEmpty()
+        }
+        if (at <= 0 || buttons.isEmpty()) return emptyList()
+        val key = tok.substring(0, at)
+        return rawSignatureButtons[key].orEmpty()
+    }
 
     private fun buildRawSignatures(): List<String> {
         if (rawSigTokens.isEmpty()) return emptyList()
@@ -388,6 +553,7 @@ data class IrdbRemoteEntry(
     val isStatefulAcPreset: Boolean get() = sourceId == SOURCE_STATEFUL_AC
 
     companion object {
+        private val EMPTY_PARSED_RAW_SIGS = emptyArray<RawWaveformSignature>()
         const val SOURCE_STATEFUL_AC = -1
         const val SOURCE_MI_REMOTE = 0
         const val SOURCE_FLIPPER_IRDB = 1
@@ -439,26 +605,26 @@ data class IrdbRemoteEntry(
         }
 
         /**
-         * Zero-allocation case-insensitive ASCII substring search against an already-lowercase [lowerNeedle].
+         * Zero-allocation case-insensitive ASCII substring search against an already-lowercase
+         * [lowerNeedle] starting at [fromIndex].
          */
-        internal fun containsLowerAscii(s: String, lowerNeedle: String): Boolean {
+        internal fun containsLowerAsciiFrom(s: String, lowerNeedle: String, fromIndex: Int): Boolean {
             val nLen = lowerNeedle.length
             if (nLen == 0) return true
-            val sLen = s.length
-            if (sLen < nLen) return false
+            val maxStart = s.length - nLen
+            if (fromIndex > maxStart) return false
             val firstLower = lowerNeedle[0]
-            if (firstLower.code >= 128) return asciiLowercase(s).contains(lowerNeedle)
+            if (firstLower.code >= 128) return asciiLowercase(s).indexOf(lowerNeedle, fromIndex) >= 0
             val firstUpper = if (firstLower in 'a'..'z') (firstLower.code - 32).toChar() else firstLower
-            val maxStart = sLen - nLen
-            var i = 0
+            var i = fromIndex
             while (i <= maxStart) {
                 val c = s[i]
-                if (c.code >= 128) return asciiLowercase(s).contains(lowerNeedle)
+                if (c.code >= 128) return asciiLowercase(s).indexOf(lowerNeedle, fromIndex) >= 0
                 if (c == firstLower || c == firstUpper) {
                     var j = 1
                     while (j < nLen) {
                         val cj = s[i + j]
-                        if (cj.code >= 128) return asciiLowercase(s).contains(lowerNeedle)
+                        if (cj.code >= 128) return asciiLowercase(s).indexOf(lowerNeedle, fromIndex) >= 0
                         val lcj = if (cj in 'A'..'Z') (cj.code + 32).toChar() else cj
                         if (lcj != lowerNeedle[j]) break
                         j++
@@ -470,12 +636,53 @@ data class IrdbRemoteEntry(
             return false
         }
 
+        /**
+         * Zero-allocation case-insensitive ASCII substring search against an already-lowercase [lowerNeedle].
+         */
+        internal fun containsLowerAscii(s: String, lowerNeedle: String): Boolean =
+            containsLowerAsciiFrom(s, lowerNeedle, 0)
+
         internal fun listContainsLowerAscii(items: List<String>, lowerNeedle: String): Boolean {
-            if (items.isEmpty()) return false
+            val size = items.size
+            if (size == 0) return false
             val nLen = lowerNeedle.length
             if (nLen == 0) return true
-            for (i in items.indices) {
-                if (containsLowerAscii(items[i], lowerNeedle)) return true
+            val firstLower = lowerNeedle[0]
+            if (firstLower.code >= 128) {
+                for (k in 0 until size) {
+                    if (asciiLowercase(items[k]).contains(lowerNeedle)) return true
+                }
+                return false
+            }
+            val firstUpper = if (firstLower in 'a'..'z') (firstLower.code - 32).toChar() else firstLower
+            for (k in 0 until size) {
+                val s = items[k]
+                val maxStart = s.length - nLen
+                if (maxStart < 0) continue
+                var i = 0
+                while (i <= maxStart) {
+                    val c = s[i]
+                    if (c.code >= 128) {
+                        if (asciiLowercase(s).contains(lowerNeedle)) return true
+                        break
+                    }
+                    if (c == firstLower || c == firstUpper) {
+                        var j = 1
+                        while (j < nLen) {
+                            val cj = s[i + j]
+                            if (cj.code >= 128) {
+                                if (asciiLowercase(s).contains(lowerNeedle)) return true
+                                i = maxStart
+                                break
+                            }
+                            val lcj = if (cj in 'A'..'Z') (cj.code + 32).toChar() else cj
+                            if (lcj != lowerNeedle[j]) break
+                            j++
+                        }
+                        if (j == nLen) return true
+                    }
+                    i++
+                }
             }
             return false
         }

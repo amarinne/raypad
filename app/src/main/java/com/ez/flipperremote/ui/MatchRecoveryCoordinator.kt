@@ -68,6 +68,7 @@ class MatchRecoveryCoordinator(
     private val siblingLoadSeq = AtomicLong(0L)
     private val saveBusy = AtomicBoolean(false)
     private var matchJob: Job? = null
+    private var identifyInitJob: Job? = null
     private var matchLoadJob: Job? = null
     private var matchPreviewJob: Job? = null
     private var autoScanJob: Job? = null
@@ -139,17 +140,26 @@ class MatchRecoveryCoordinator(
 
     // --- Navigation Entry Points ---
 
+    internal fun ensureIdentifyCatalogLoaded() {
+        if (_matchUi.value.catalogTotalCount > 0 || identifyInitJob?.isActive == true) return
+        identifyInitJob = scope.launch {
+            val catalog = irdb.getCatalog()
+            _matchUi.update {
+                it.copy(sources = catalog.sources, catalogTotalCount = catalog.entries.size)
+            }
+        }
+    }
+
+    internal fun ensureRecoveryInitialized() {
+        if (_recoveryUi.value.siblings.isEmpty() && recoverySiblingJob?.isActive != true) {
+            refreshRecoverySiblings()
+        }
+    }
+
     fun openIdentifyRemote() {
         if (_matchUi.value.pivotMode) exitPivotModeInternal()
         pushRoute(AppRoute.IdentifyRemote)
-        if (_matchUi.value.catalogTotalCount == 0) {
-            scope.launch {
-                val catalog = irdb.getCatalog()
-                _matchUi.update {
-                    it.copy(sources = catalog.sources, catalogTotalCount = catalog.entries.size)
-                }
-            }
-        }
+        ensureIdentifyCatalogLoaded()
     }
 
     fun openRecoveryBlank(preferScanner: Boolean = false) {

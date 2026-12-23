@@ -2,7 +2,6 @@ package com.ez.flipperremote.catalog
 
 import com.ez.flipperremote.ac.AcProtocolFamily
 import com.ez.flipperremote.model.DeviceCategory
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -57,11 +56,19 @@ object IrdbIndexEngine {
     private val EMPTY_INT_ARRAY = IntArray(0)
 
     private class SearchScratch {
+        val singleSlice = CatalogTrigramIndex.ShortSliceResult()
+
         var matchIdx = IntArray(512)
         var matchScores = IntArray(512)
         var matchCount = 0
         var excludedConverted = 0
 
+        // O(1) dense mirror-group dedup arrays
+        var mgStamp = IntArray(0)
+        var mgToLocal = IntArray(0)
+        var mgCurStamp = 0
+
+        // Fallback 128-bit open-addressed table for unindexed lists (< 64 entries) or tiny cold queries
         var tableLo = LongArray(1024)
         var tableHi = LongArray(1024)
         var tableGroup = IntArray(1024)
@@ -90,7 +97,29 @@ object IrdbIndexEngine {
             matchCount = c + 1
         }
 
-        fun prepareDedup(matchCount: Int): Int {
+        fun prepareMirrorGroupDedup(groupCount: Int, matchCount: Int): Int {
+            if (mgStamp.size < groupCount) {
+                val next = nextPow2(groupCount)
+                mgStamp = IntArray(next)
+                mgToLocal = IntArray(next)
+                mgCurStamp = 0
+            }
+            if (groupHead.size < matchCount) {
+                val next = nextPow2(matchCount)
+                groupHead = IntArray(next)
+                groupBest = IntArray(next)
+                groupSize = IntArray(next)
+                nextInGroup = IntArray(next)
+            }
+            mgCurStamp++
+            if (mgCurStamp == Int.MAX_VALUE) {
+                Arrays.fill(mgStamp, 0)
+                mgCurStamp = 1
+            }
+            return mgCurStamp
+        }
+
+        fun prepareDigestDedup(matchCount: Int): Int {
             val cap = nextPow2(matchCount * 2)
             if (tableLo.size < cap) {
                 tableLo = LongArray(cap)
@@ -115,9 +144,15 @@ object IrdbIndexEngine {
         }
 
         fun maybeShrink() {
+            singleSlice.postings = null
             if (matchIdx.size > MAX_RETAINED_MATCH_CAP) {
                 matchIdx = IntArray(512)
                 matchScores = IntArray(512)
+            }
+            if (mgStamp.size > MAX_RETAINED_MG_CAP) {
+                mgStamp = IntArray(0)
+                mgToLocal = IntArray(0)
+                mgCurStamp = 0
             }
             if (tableLo.size > MAX_RETAINED_TABLE_CAP) {
                 tableLo = LongArray(1024)
@@ -135,8 +170,9 @@ object IrdbIndexEngine {
         }
 
         companion object {
-            private const val MAX_RETAINED_MATCH_CAP = 2048
-            private const val MAX_RETAINED_TABLE_CAP = 4096
+            private const val MAX_RETAINED_MATCH_CAP = 16_384
+            private const val MAX_RETAINED_MG_CAP = 16_384
+            private const val MAX_RETAINED_TABLE_CAP = 16_384
         }
     }
 
@@ -177,43 +213,118 @@ object IrdbIndexEngine {
 
     fun parseIndexJson(rawJson: String): List<IrdbRemoteEntry> = parseCatalogIndex(rawJson).entries
 
-    fun parseCatalogIndex(rawJson: String): ParsedCatalogIndex =
-        IrdbCatalogParser(rawJson.toByteArray(StandardCharsets.UTF_8)).parse()
+    fun parseCatalogIndex(rawJson: String): ParsedCatalogIndex {
+        val bytes = rawJson.toByteArray(StandardCharsets.UTF_8)
+        return IrdbCatalogParser(bytes, bytes.size).parse()
+    }
 
     fun parseCatalogIndex(input: InputStream): ParsedCatalogIndex =
-        IrdbCatalogParser(readAllStreamBytes(input)).parse()
+        IrdbCatalogParser(input).parse()
 
-    private fun readAllStreamBytes(input: InputStream): ByteArray {
+    internal class ByteBufferSlice(val data: ByteArray, val length: Int)
+
+    internal fun readAllStreamBytes(input: InputStream): ByteBufferSlice {
         val avail = runCatching { input.available() }.getOrDefault(0)
-        if (avail > 0) {
+        // Only trust available() as an exact pre-sizing hint when it is >= 64 bytes
+        // (GZIPInputStream.available() returns 1 while not at EOF).
+        if (avail >= 64) {
             val direct = ByteArray(avail)
             var off = 0
             while (off < avail) {
                 val n = input.read(direct, off, avail - off)
-                if (n < 0) return direct.copyOf(off)
+                if (n < 0) return ByteBufferSlice(direct, off)
                 off += n
             }
             val next = input.read()
-            if (next < 0) return direct
-            val baos = ByteArrayOutputStream(avail + 65_536)
-            baos.write(direct, 0, off)
-            baos.write(next)
-            val buf = ByteArray(65_536)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                baos.write(buf, 0, n)
-            }
-            return baos.toByteArray()
+            if (next < 0) return ByteBufferSlice(direct, off)
+            return readRemainingChunked(input, direct, off, next)
         }
-        val baos = ByteArrayOutputStream(65_536)
-        val buf = ByteArray(65_536)
+        val firstChunk = ByteArray(65_536)
+        var off = 0
+        while (off < firstChunk.size) {
+            val n = input.read(firstChunk, off, firstChunk.size - off)
+            if (n < 0) return ByteBufferSlice(firstChunk, off)
+            off += n
+        }
+        val next = input.read()
+        if (next < 0) return ByteBufferSlice(firstChunk, off)
+        return readRemainingChunked(input, firstChunk, off, next)
+    }
+
+    private fun readRemainingChunked(
+        input: InputStream,
+        first: ByteArray,
+        firstLen: Int,
+        nextByte: Int,
+    ): ByteBufferSlice {
+        val chunks = ArrayList<ByteArray>(16)
+        val chunkLens = IntArray(64)
+        var chunkCount = 0
+        chunks.add(first)
+        chunkLens[chunkCount++] = firstLen
+        var total = firstLen
+
+        var chunkCap = maxOf(firstLen, 131_072).coerceAtMost(1_048_576)
+        var cur = ByteArray(chunkCap)
+        cur[0] = nextByte.toByte()
+        var curOff = 1
+
         while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            baos.write(buf, 0, n)
+            val n = input.read(cur, curOff, cur.size - curOff)
+            if (n < 0) {
+                if (curOff > 0) {
+                    chunks.add(cur)
+                    if (chunkCount == chunkLens.size) {
+                        val merged = ByteArray(total + curOff)
+                        var dst = 0
+                        for (i in 0 until chunkCount) {
+                            val l = chunkLens[i]
+                            System.arraycopy(chunks[i], 0, merged, dst, l)
+                            dst += l
+                        }
+                        System.arraycopy(cur, 0, merged, dst, curOff)
+                        return ByteBufferSlice(merged, total + curOff)
+                    }
+                    chunkLens[chunkCount++] = curOff
+                    total += curOff
+                }
+                break
+            }
+            curOff += n
+            if (curOff == cur.size) {
+                chunks.add(cur)
+                if (chunkCount == chunkLens.size) {
+                    val consolidated = ByteArray(total + curOff)
+                    var dst = 0
+                    for (i in 0 until chunkCount) {
+                        val l = chunkLens[i]
+                        System.arraycopy(chunks[i], 0, consolidated, dst, l)
+                        dst += l
+                    }
+                    System.arraycopy(cur, 0, consolidated, dst, curOff)
+                    chunks.clear()
+                    chunks.add(consolidated)
+                    chunkLens[0] = total + curOff
+                    chunkCount = 1
+                    total += curOff
+                } else {
+                    chunkLens[chunkCount++] = curOff
+                    total += curOff
+                }
+                if (chunkCap < 1_048_576) chunkCap = (chunkCap shl 1).coerceAtMost(1_048_576)
+                cur = ByteArray(chunkCap)
+                curOff = 0
+            }
         }
-        return baos.toByteArray()
+
+        val combined = ByteArray(total)
+        var dst = 0
+        for (i in 0 until chunkCount) {
+            val l = chunkLens[i]
+            System.arraycopy(chunks[i], 0, combined, dst, l)
+            dst += l
+        }
+        return ByteBufferSlice(combined, total)
     }
 
     internal fun resolveButtonIndicesSlice(
@@ -322,11 +433,16 @@ object IrdbIndexEngine {
 
         var candidateIndices: IntArray? = null
         var candidateGroupLists: ArrayList<IntArray>? = null
+        var shortPostings: ShortArray? = null
+        var shortOff = 0
+        var shortLen = 0
         var checkProto = effectiveProto
         var checkAddr = parsed.addressHex
         var checkCat = catFilter
         var checkBrand = brandExactLower
+        var checkSource = effectiveSource
 
+        val scratch = searchScratch.get()!!
         if (lookup != null) {
             if (brandExactLower != null) {
                 candidateIndices = intersectNullable(candidateIndices, lookup.entriesForBrandLower(brandExactLower))
@@ -347,17 +463,39 @@ object IrdbIndexEngine {
                 candidateIndices = intersectNullable(candidateIndices, lookup.entriesForCategory(catFilter))
                 checkCat = null
             }
+            if (effectiveSource != null) {
+                candidateIndices = intersectNullable(candidateIndices, lookup.entriesForSource(effectiveSource))
+                checkSource = null
+            }
             if (effectiveRawOnly) {
                 candidateIndices = intersectNullable(candidateIndices, lookup.rawEntryIndices())
             }
             if (hasFreeTokens && (candidateIndices == null || candidateIndices.isNotEmpty())) {
                 val trigram = lookup.trigramIndexForFreeText()
                 if (trigram != null) {
-                    val narrowed = trigram.findCandidates(parsed.freeTokens, IrdbQueryEngine.searchAliases::get, candidateIndices)
-                    if (narrowed != null) candidateIndices = narrowed
+                    if (candidateIndices == null && parsed.freeTokens.size == 1) {
+                        val sLen = trigram.findSingleTokenSlice(
+                            parsed.freeTokens[0],
+                            IrdbQueryEngine.searchAliases::get,
+                            scratch.singleSlice,
+                        )
+                        if (sLen == 0) {
+                            return CatalogSearchResult(emptyList(), 0, 0, parsed)
+                        } else if (sLen > 0) {
+                            shortPostings = scratch.singleSlice.postings
+                            shortOff = scratch.singleSlice.offset
+                            shortLen = sLen
+                        } else {
+                            val narrowed = trigram.findCandidates(parsed.freeTokens, IrdbQueryEngine.searchAliases::get, null)
+                            if (narrowed != null) candidateIndices = narrowed
+                        }
+                    } else {
+                        val narrowed = trigram.findCandidates(parsed.freeTokens, IrdbQueryEngine.searchAliases::get, candidateIndices)
+                        if (narrowed != null) candidateIndices = narrowed
+                    }
                 }
             }
-            if (candidateIndices == null && catGroup != null) {
+            if (candidateIndices == null && shortPostings == null && catGroup != null) {
                 val groupLists = ArrayList<IntArray>(catGroup.size)
                 for (c in catGroup) {
                     val arr = lookup.entriesForCategory(c)
@@ -367,15 +505,42 @@ object IrdbIndexEngine {
             }
         }
 
-        val scratch = searchScratch.get()!!
         try {
             scratch.resetMatches()
             val checkCatGroup = if (candidateGroupLists != null) null else catGroup
 
-            if (candidateIndices != null) {
+            if (shortPostings != null) {
+                val end = shortOff + shortLen
+                if (checkCat == null && checkCatGroup == null && checkBrand == null && checkSource == null &&
+                    checkProto == null && !effectiveRawOnly && checkAddr == null &&
+                    parsed.keyFilter.isNullOrEmpty() && effectiveCached == null
+                ) {
+                    // Tight fast loop for plain single-token free-text queries (no structured filters)
+                    val tok = parsed.freeTokens[0]
+                    for (k in shortOff until end) {
+                        val entryIdx = shortPostings[k].toInt()
+                        val e = entries[entryIdx]
+                        val s = IrdbQueryEngine.scorePlainSingleToken(e, tok)
+                        if (s <= 0) continue
+                        if (e.isConverted && !effectiveIncludeConverted) {
+                            scratch.excludedConverted++
+                            continue
+                        }
+                        scratch.addMatch(entryIdx, s, true)
+                    }
+                } else {
+                    for (k in shortOff until end) {
+                        collectCandidate(
+                            entries, shortPostings[k].toInt(), scratch, checkCat, checkCatGroup, checkBrand, checkSource,
+                            checkProto, effectiveRawOnly, checkAddr, parsed.keyFilter, effectiveCached, cachedUniqueKeys,
+                            hasFreeTokens, parsed.freeTokens, effectiveIncludeConverted,
+                        )
+                    }
+                }
+            } else if (candidateIndices != null) {
                 for (k in candidateIndices.indices) {
                     collectCandidate(
-                        entries, candidateIndices[k], scratch, checkCat, checkCatGroup, checkBrand, effectiveSource,
+                        entries, candidateIndices[k], scratch, checkCat, checkCatGroup, checkBrand, checkSource,
                         checkProto, effectiveRawOnly, checkAddr, parsed.keyFilter, effectiveCached, cachedUniqueKeys,
                         hasFreeTokens, parsed.freeTokens, effectiveIncludeConverted,
                     )
@@ -385,19 +550,55 @@ object IrdbIndexEngine {
                     val arr = candidateGroupLists[l]
                     for (k in arr.indices) {
                         collectCandidate(
-                            entries, arr[k], scratch, checkCat, checkCatGroup, checkBrand, effectiveSource,
+                            entries, arr[k], scratch, checkCat, checkCatGroup, checkBrand, checkSource,
                             checkProto, effectiveRawOnly, checkAddr, parsed.keyFilter, effectiveCached, cachedUniqueKeys,
                             hasFreeTokens, parsed.freeTokens, effectiveIncludeConverted,
                         )
                     }
                 }
             } else {
-                for (i in entries.indices) {
-                    collectCandidate(
-                        entries, i, scratch, checkCat, checkCatGroup, checkBrand, effectiveSource,
-                        checkProto, effectiveRawOnly, checkAddr, parsed.keyFilter, effectiveCached, cachedUniqueKeys,
-                        hasFreeTokens, parsed.freeTokens, effectiveIncludeConverted,
-                    )
+                val isPlainUnfilteredSingle = hasFreeTokens && parsed.freeTokens.size == 1 &&
+                    checkCat == null && checkCatGroup == null && checkBrand == null && checkSource == null &&
+                    checkProto == null && !effectiveRawOnly && checkAddr == null &&
+                    parsed.keyFilter.isNullOrEmpty() && effectiveCached == null &&
+                    IrdbQueryEngine.searchAliases[parsed.freeTokens[0]] == null
+                if (isPlainUnfilteredSingle) {
+                    val tok = parsed.freeTokens[0]
+                    val n = entries.size
+                    for (i in 0 until n) {
+                        val e = entries[i]
+                        val s = IrdbQueryEngine.scorePlainSingleToken(e, tok)
+                        if (s <= 0) continue
+                        if (e.isConverted && !effectiveIncludeConverted) {
+                            scratch.excludedConverted++
+                            continue
+                        }
+                        scratch.addMatch(i, s, true)
+                    }
+                } else if (!hasFreeTokens && checkCat == null && checkCatGroup == null && checkBrand == null &&
+                    checkSource == null && checkProto == null && !effectiveRawOnly && checkAddr == null &&
+                    parsed.keyFilter.isNullOrEmpty() && effectiveCached == null
+                ) {
+                    val n = entries.size
+                    if (effectiveIncludeConverted) {
+                        for (i in 0 until n) scratch.addMatch(i, 0, false)
+                    } else {
+                        for (i in 0 until n) {
+                            if (entries[i].isConverted) {
+                                scratch.excludedConverted++
+                            } else {
+                                scratch.addMatch(i, 0, false)
+                            }
+                        }
+                    }
+                } else {
+                    for (i in entries.indices) {
+                        collectCandidate(
+                            entries, i, scratch, checkCat, checkCatGroup, checkBrand, checkSource,
+                            checkProto, effectiveRawOnly, checkAddr, parsed.keyFilter, effectiveCached, cachedUniqueKeys,
+                            hasFreeTokens, parsed.freeTokens, effectiveIncludeConverted,
+                        )
+                    }
                 }
             }
 
@@ -409,7 +610,20 @@ object IrdbIndexEngine {
 
             val effectiveLimit = if (isUnfilteredEmpty && lookup != null) maxOf(limit, DEFAULT_SEARCH_LIMIT) else limit
             val res = if (dedupMirrors && matchCount > 1) {
-                dedupAndTakeTopK(entries, scratch, matchCount, hasFreeTokens, effectiveLimit, excludedConverted, parsed)
+                if (lookup != null && (lookup.hasMirrorGroupTable(effectiveIncludeConverted) || matchCount >= 64)) {
+                    dedupAndTakeTopKFast(
+                        entries,
+                        lookup.mirrorGroupTable(effectiveIncludeConverted),
+                        scratch,
+                        matchCount,
+                        hasFreeTokens,
+                        effectiveLimit,
+                        excludedConverted,
+                        parsed,
+                    )
+                } else {
+                    dedupAndTakeTopKDigest(entries, scratch, matchCount, hasFreeTokens, effectiveLimit, excludedConverted, parsed)
+                }
             } else {
                 takeTopKDirect(entries, scratch.matchIdx, scratch.matchScores, matchCount, hasFreeTokens, effectiveLimit, excludedConverted, parsed)
             }
@@ -470,7 +684,70 @@ object IrdbIndexEngine {
         scratch.addMatch(entryIdx, score, hasFreeTokens)
     }
 
-    private fun dedupAndTakeTopK(
+    /**
+     * O(1) zero-hash mirror deduplication using dense `mirrorGroupIds` and a stamped `IntArray`.
+     */
+    private fun dedupAndTakeTopKFast(
+        entries: List<IrdbRemoteEntry>,
+        mgTable: CatalogLookupIndex.MirrorGroupTable,
+        scratch: SearchScratch,
+        matchCount: Int,
+        hasFreeTokens: Boolean,
+        limit: Int,
+        excludedConverted: Int,
+        parsed: ParsedCatalogQuery,
+    ): CatalogSearchResult {
+        val stamp = scratch.prepareMirrorGroupDedup(mgTable.groupCount, matchCount)
+        val groupIds = mgTable.groupIds
+        val mgStamp = scratch.mgStamp
+        val mgToLocal = scratch.mgToLocal
+        val matchIdx = scratch.matchIdx
+        val matchScores = scratch.matchScores
+        val groupHead = scratch.groupHead
+        val groupBest = scratch.groupBest
+        val groupSize = scratch.groupSize
+        val nextInGroup = scratch.nextInGroup
+        var numGroups = 0
+
+        for (m in 0 until matchCount) {
+            val entryIdx = matchIdx[m]
+            val mg = groupIds[entryIdx]
+            if (mg < 0) {
+                val g = numGroups++
+                groupHead[g] = m
+                groupBest[g] = m
+                groupSize[g] = 1
+                nextInGroup[m] = -1
+            } else if (mgStamp[mg] != stamp) {
+                mgStamp[mg] = stamp
+                val g = numGroups++
+                mgToLocal[mg] = g
+                groupHead[g] = m
+                groupBest[g] = m
+                groupSize[g] = 1
+                nextInGroup[m] = -1
+            } else {
+                val existing = mgToLocal[mg]
+                nextInGroup[m] = groupHead[existing]
+                groupHead[existing] = m
+                groupSize[existing]++
+                val bestM = groupBest[existing]
+                if (isBetterMirrorPrimary(
+                        entries[entryIdx],
+                        if (hasFreeTokens) matchScores[m] else 0,
+                        entries[matchIdx[bestM]],
+                        if (hasFreeTokens) matchScores[bestM] else 0,
+                    )
+                ) {
+                    groupBest[existing] = m
+                }
+            }
+        }
+
+        return finalizeDedupTopK(entries, scratch, numGroups, hasFreeTokens, limit, excludedConverted, parsed)
+    }
+
+    private fun dedupAndTakeTopKDigest(
         entries: List<IrdbRemoteEntry>,
         scratch: SearchScratch,
         matchCount: Int,
@@ -479,7 +756,7 @@ object IrdbIndexEngine {
         excludedConverted: Int,
         parsed: ParsedCatalogQuery,
     ): CatalogSearchResult {
-        val mask = scratch.prepareDedup(matchCount)
+        val mask = scratch.prepareDigestDedup(matchCount)
         val stamp = scratch.stamp
         val tableLo = scratch.tableLo
         val tableHi = scratch.tableHi
@@ -539,13 +816,34 @@ object IrdbIndexEngine {
             }
         }
 
+        return finalizeDedupTopK(entries, scratch, numGroups, hasFreeTokens, limit, excludedConverted, parsed)
+    }
+
+    private fun finalizeDedupTopK(
+        entries: List<IrdbRemoteEntry>,
+        scratch: SearchScratch,
+        numGroups: Int,
+        hasFreeTokens: Boolean,
+        limit: Int,
+        excludedConverted: Int,
+        parsed: ParsedCatalogQuery,
+    ): CatalogSearchResult {
+        val matchIdx = scratch.matchIdx
+        val matchScores = scratch.matchScores
+        val groupHead = scratch.groupHead
+        val groupBest = scratch.groupBest
+        val groupSize = scratch.groupSize
+        val nextInGroup = scratch.nextInGroup
+
         val kCap = minOf(limit, numGroups)
         val topGroups = IntArray(kCap)
         var topSize = 0
+        var worstScore = Int.MIN_VALUE
         for (g in 0 until numGroups) {
             val bestM = groupBest[g]
-            val candEntry = entries[matchIdx[bestM]]
             val candScore = if (hasFreeTokens) matchScores[bestM] else 0
+            if (topSize == kCap && hasFreeTokens && candScore < worstScore) continue
+            val candEntry = entries[matchIdx[bestM]]
             if (topSize == kCap) {
                 val worstM = groupBest[topGroups[topSize - 1]]
                 val cmpWorst = if (hasFreeTokens) {
@@ -574,6 +872,7 @@ object IrdbIndexEngine {
                 }
                 topGroups[lo] = g
                 topSize = newSize
+                if (hasFreeTokens && topSize == kCap) worstScore = matchScores[groupBest[topGroups[topSize - 1]]]
             }
         }
 
@@ -720,7 +1019,6 @@ object IrdbIndexEngine {
         val catFilter = category?.takeIf { it.isNotBlank() }
         val tokens = IrdbQueryEngine.splitLowerTokens(query)
         val lookup = CatalogLookupIndex.forEntries(entries)
-
         if (tokens.isEmpty()) {
             if (catFilter == null && sourceId == null && lookup != null) {
                 lookup.getCachedSimpleEmptySearch(limit)?.let { cached ->
@@ -735,6 +1033,11 @@ object IrdbIndexEngine {
                     val e = entries[arr[k]]
                     if (sourceId != null && e.sourceId != sourceId) continue
                     insertTopKEntry(top, e, effectiveLimit)
+                }
+            } else if (sourceId != null && lookup != null) {
+                val arr = lookup.entriesForSource(sourceId)
+                for (k in arr.indices) {
+                    insertTopKEntry(top, entries[arr[k]], effectiveLimit)
                 }
             } else {
                 for (i in entries.indices) {
@@ -752,17 +1055,44 @@ object IrdbIndexEngine {
         }
 
         val catArr = if (catFilter != null && lookup != null) lookup.entriesForCategory(catFilter) else null
-        val candidates = if (lookup != null) {
-            lookup.trigramIndexForFreeText()?.findCandidates(tokens, IrdbQueryEngine.searchAliases::get, catArr) ?: catArr
-        } else {
-            catArr
+        var shortPostings: ShortArray? = null
+        var shortOff = 0
+        var shortLen = 0
+        var candidates: IntArray? = catArr
+        if (lookup != null) {
+            val trigram = lookup.trigramIndexForFreeText()
+            if (trigram != null) {
+                if (catArr == null && tokens.size == 1) {
+                    val scratch = searchScratch.get()!!
+                    val sLen = trigram.findSingleTokenSlice(tokens[0], IrdbQueryEngine.searchAliases::get, scratch.singleSlice)
+                    if (sLen == 0) return emptyList()
+                    if (sLen > 0) {
+                        shortPostings = scratch.singleSlice.postings
+                        shortOff = scratch.singleSlice.offset
+                        shortLen = sLen
+                    } else {
+                        candidates = trigram.findCandidates(tokens, IrdbQueryEngine.searchAliases::get, null)
+                    }
+                } else {
+                    candidates = trigram.findCandidates(tokens, IrdbQueryEngine.searchAliases::get, catArr) ?: catArr
+                }
+            }
         }
 
         val kCap = minOf(limit, entries.size)
         val topEntries = ArrayList<IrdbRemoteEntry>(minOf(kCap, 128))
         val topScores = IntArray(kCap)
         val checkCat = catFilter != null && (catArr == null)
-        if (candidates != null) {
+        if (shortPostings != null) {
+            val tok = tokens[0]
+            val end = shortOff + shortLen
+            for (k in shortOff until end) {
+                val e = entries[shortPostings[k].toInt()]
+                if (sourceId != null && e.sourceId != sourceId) continue
+                val score = IrdbQueryEngine.scorePlainSingleToken(e, tok)
+                if (score > 0) insertTopKScored(topEntries, topScores, e, score, kCap)
+            }
+        } else if (candidates != null) {
             for (k in candidates.indices) {
                 val e = entries[candidates[k]]
                 if (checkCat && e.category != catFilter) continue
@@ -805,25 +1135,23 @@ object IrdbIndexEngine {
         }
     }
 
-    private val searchCategoryPriority: Map<String, Int> = mapOf(
-        "TVs" to 0,
-        "ACs" to 1,
-        "Fans" to 2,
-        "LED Lighting" to 3,
-        "Projectors" to 4,
-        "SoundBars" to 5,
-        "Streaming Devices" to 6,
-        "Audio and Video Receivers" to 7,
-        "Speakers" to 8,
-        "DVD Players" to 9,
-        "Cable Boxes" to 10,
-        "Air Purifiers" to 11,
-        "Heaters" to 12,
-        "Cameras" to 13,
-    )
-
-    private fun categorySearchPriority(category: String): Int =
-        searchCategoryPriority[category] ?: 20
+    private fun categorySearchPriority(category: String): Int = when (category) {
+        "TVs" -> 0
+        "ACs" -> 1
+        "Fans" -> 2
+        "LED Lighting" -> 3
+        "Projectors" -> 4
+        "SoundBars" -> 5
+        "Streaming Devices" -> 6
+        "Audio and Video Receivers" -> 7
+        "Speakers" -> 8
+        "DVD Players" -> 9
+        "Cable Boxes" -> 10
+        "Air Purifiers" -> 11
+        "Heaters" -> 12
+        "Cameras" -> 13
+        else -> 20
+    }
 
     private fun compareScored(entryA: IrdbRemoteEntry, scoreA: Int, entryB: IrdbRemoteEntry, scoreB: Int): Int {
         if (scoreA != scoreB) return scoreB.compareTo(scoreA)

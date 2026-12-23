@@ -376,7 +376,11 @@ class IrdbRepository(private val context: Context) {
             if (path.split('/').any { it == ".." }) return null
             val trimmed = path.trimStart('/')
             if (trimmed.isBlank()) return null
-            val clean = trimmed.removeSuffix(".json") + ".ir"
+            val clean = if (trimmed.endsWith(".json", ignoreCase = true)) {
+                trimmed.dropLast(5) + ".ir"
+            } else {
+                "$trimmed.ir"
+            }
             val target = File(cacheRoot, "s${entry.sourceId}/$clean")
             val canonicalRoot = runCatching { cacheRoot.canonicalFile.toPath() }.getOrNull() ?: return null
             val canonicalTarget = runCatching { target.canonicalFile.toPath() }.getOrNull() ?: return null

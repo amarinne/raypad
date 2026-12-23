@@ -55,11 +55,18 @@ data class IrTransportStatus(
     val usbDongleHasPermission: Boolean = false,
     val wifiHub: WifiHubConfig = WifiHubConfig(),
     val wiredAudioReady: Boolean = false,
+    val isLoaded: Boolean = true,
 ) {
-    val hasAnyReady: Boolean get() = resolvedMode != null
+    /**
+     * True when a transport is ready, or while the initial async probe is still in flight
+     * (`!isLoaded`) so cold-start screens do not flash a false "No IR output" state.
+     */
+    val hasAnyReady: Boolean get() = resolvedMode != null || !isLoaded
 
     val activeSummary: String
-        get() = when (selectedMode) {
+        get() {
+            if (!isLoaded) return "Checking"
+            return when (selectedMode) {
             IrOutputMode.AUTO -> when (resolvedMode) {
                 IrOutputMode.BUILT_IN -> "Auto · Phone IR"
                 IrOutputMode.FLIPPER_BLE -> "Auto · ${flipperBleName ?: "Flipper Bluetooth"}"
@@ -80,6 +87,7 @@ data class IrTransportStatus(
             IrOutputMode.USB_DONGLE -> usbDongleName ?: "USB-C IR not connected"
             IrOutputMode.WIFI_HUB -> if (wifiHub.isConfigured) "${wifiHub.type.label} · ${wifiHub.host}" else "Enter hub IP"
             IrOutputMode.AUDIO_JACK -> if (wiredAudioReady) "Audio IR · Wired output" else "Audio IR · Plug in dongle"
+            }
         }
 
     fun isModeDetected(mode: IrOutputMode): Boolean = when (mode) {

@@ -22,14 +22,22 @@ data class SubGhzKeyInfo(
         get() {
             val hz = frequencyHz ?: return null
             if (hz <= 0L) return null
-            val hundredths = kotlin.math.round(hz / 10_000.0).toLong()
-            val whole = hundredths / 100L
-            val frac = (hundredths % 100L).toInt()
-            val sb = StringBuilder(12)
-            sb.append(whole).append('.')
-            if (frac < 10) sb.append('0')
-            sb.append(frac).append(" MHz")
-            return sb.toString()
+            return when (hz) {
+                433_920_000L -> "433.92 MHz"
+                315_000_000L -> "315.00 MHz"
+                868_350_000L -> "868.35 MHz"
+                390_000_000L -> "390.00 MHz"
+                else -> {
+                    val hundredths = kotlin.math.round(hz / 10_000.0).toLong()
+                    val whole = hundredths / 100L
+                    val frac = (hundredths % 100L).toInt()
+                    val sb = StringBuilder(12)
+                    sb.append(whole).append('.')
+                    if (frac < 10) sb.append('0')
+                    sb.append(frac).append(" MHz")
+                    sb.toString()
+                }
+            }
         }
 
     fun shortSummary(): String {
@@ -579,48 +587,101 @@ object SubGhzGroupEngine {
         val len = rawTitle.length
         var start = 0
         var end = len
-        while (start < end && (rawTitle[start] <= ' ' || rawTitle[start] == '_' || rawTitle[start] == '-')) start++
-        while (end > start && (rawTitle[end - 1] <= ' ' || rawTitle[end - 1] == '_' || rawTitle[end - 1] == '-')) end--
+        while (start < end && isTitleSep(rawTitle[start])) start++
+        while (end > start && isTitleSep(rawTitle[end - 1])) end--
         if (start >= end) return null
 
-        val tokens = ArrayList<String>(6)
-        var i = start
-        while (i < end) {
-            val tStart = i
-            while (i < end && rawTitle[i] != '_' && rawTitle[i] != '-' && !rawTitle[i].isWhitespace()) i++
-            if (i > tStart) tokens.add(rawTitle.substring(tStart, i))
-            while (i < end && (rawTitle[i] == '_' || rawTitle[i] == '-' || rawTitle[i].isWhitespace())) i++
-        }
-        val count = tokens.size
-        if (count < 2) return null
+        // Scan backwards for the last token [t1Start, end)
+        var t1Start = end
+        while (t1Start > start && !isTitleSep(rawTitle[t1Start - 1])) t1Start--
+        if (t1Start <= start) return null // fewer than 2 tokens
 
-        if (count >= 3) {
-            val tail2 = "${tokens[count - 2].lowercase(Locale.ROOT)}_${tokens[count - 1].lowercase(Locale.ROOT)}"
-            twoTokenSuffixes[tail2]?.let { (label, role) ->
-                val prefix = joinTokensWithUnderscore(tokens, count - 2)
-                if (prefix.isNotEmpty()) return Triple(prefix, label, role)
+        // Find end of preceding token [..., p1End)
+        var p1End = t1Start
+        while (p1End > start && isTitleSep(rawTitle[p1End - 1])) p1End--
+        if (p1End <= start) return null
+
+        // Check if there is a 3rd token before the last 2 tokens for twoTokenSuffixes
+        var t2Start = p1End
+        while (t2Start > start && !isTitleSep(rawTitle[t2Start - 1])) t2Start--
+        val tail1 = asciiLowerSlice(rawTitle, t1Start, end)
+        if (t2Start > start) {
+            var p2End = t2Start
+            while (p2End > start && isTitleSep(rawTitle[p2End - 1])) p2End--
+            if (p2End > start) {
+                val tail2 = asciiLowerSlice(rawTitle, t2Start, p1End) + "_" + tail1
+                twoTokenSuffixes[tail2]?.let { (label, role) ->
+                    val prefix = normalizePrefixWithUnderscores(rawTitle, start, p2End)
+                    if (prefix.isNotEmpty()) return Triple(prefix, label, role)
+                }
             }
         }
 
-        val tail1 = tokens[count - 1].lowercase(Locale.ROOT)
         oneTokenSuffixes[tail1]?.let { (label, role) ->
-            val prefix = joinTokensWithUnderscore(tokens, count - 1)
+            val prefix = normalizePrefixWithUnderscores(rawTitle, start, p1End)
             if (prefix.isNotEmpty()) return Triple(prefix, label, role)
         }
         return null
     }
 
-    private fun joinTokensWithUnderscore(tokens: List<String>, limit: Int): String {
-        if (limit <= 0) return ""
-        if (limit == 1) return tokens[0]
-        var total = limit - 1
-        for (i in 0 until limit) total += tokens[i].length
-        val sb = StringBuilder(total)
-        for (i in 0 until limit) {
-            if (i > 0) sb.append('_')
-            sb.append(tokens[i])
+    private fun isTitleSep(c: Char): Boolean = c == '_' || c == '-' || c.isWhitespace()
+
+    private fun asciiLowerSlice(s: String, start: Int, end: Int): String {
+        val n = end - start
+        var needsCopy = false
+        for (i in start until end) {
+            val c = s[i]
+            if (c in 'A'..'Z' || c.code >= 128) {
+                needsCopy = true
+                break
+            }
         }
-        return sb.toString()
+        if (!needsCopy) return s.substring(start, end)
+        val chars = CharArray(n)
+        for (i in 0 until n) {
+            val c = s[start + i]
+            if (c.code >= 128) return s.substring(start, end).lowercase(Locale.ROOT)
+            chars[i] = if (c in 'A'..'Z') (c.code + 32).toChar() else c
+        }
+        return String(chars)
+    }
+
+    private fun normalizePrefixWithUnderscores(s: String, start: Int, end: Int): String {
+        if (start >= end) return ""
+        var clean = true
+        var prevUnderscore = false
+        for (i in start until end) {
+            val c = s[i]
+            if (c == '_') {
+                if (prevUnderscore) {
+                    clean = false
+                    break
+                }
+                prevUnderscore = true
+            } else if (c == '-' || c.isWhitespace()) {
+                clean = false
+                break
+            } else {
+                prevUnderscore = false
+            }
+        }
+        if (clean) return s.substring(start, end)
+        val out = CharArray(end - start)
+        var n = 0
+        var prevSep = false
+        for (i in start until end) {
+            val c = s[i]
+            if (isTitleSep(c)) {
+                if (!prevSep) {
+                    out[n++] = '_'
+                    prevSep = true
+                }
+            } else {
+                out[n++] = c
+                prevSep = false
+            }
+        }
+        return String(out, 0, n)
     }
 
     fun inferRoleFromLabel(label: String): SubGhzButtonRole {
@@ -803,20 +864,25 @@ object SubGhzGroupEngine {
         // Auto-detected multi-button groups (>= 2 matching keys)
         for ((normPrefix, pairs) in autoCandidates) {
             if (pairs.size < 2) {
-                standalone.addAll(pairs.map { it.first })
+                for (i in pairs.indices) standalone.add(pairs[i].first)
                 continue
             }
-            val displayName = prettifyGroupName(pairs.first().second.first)
-            val buttons = pairs.map { (item, parsed) ->
+            val displayName = prettifyGroupName(pairs[0].second.first)
+            val buttons = ArrayList<SubGhzRemoteButton>(pairs.size)
+            for (i in pairs.indices) {
+                val (item, parsed) = pairs[i]
                 val label = item.buttonLabel?.trim()?.ifEmpty { null } ?: parsed.second
                 val role = if (item.buttonLabel.isNullOrBlank()) parsed.third else inferRoleFromLabel(label)
-                SubGhzRemoteButton(
-                    item = item,
-                    label = label,
-                    role = role,
-                    info = item.subGhzInfo ?: SubGhzKeyInfo(),
+                buttons.add(
+                    SubGhzRemoteButton(
+                        item = item,
+                        label = label,
+                        role = role,
+                        info = item.subGhzInfo ?: EMPTY_KEY_INFO,
+                    )
                 )
-            }.sortedWith(buttonComparator())
+            }
+            buttons.sortWith(BUTTON_COMPARATOR)
             groups.add(
                 createGroup(
                     key = "auto:$normPrefix",
@@ -827,11 +893,8 @@ object SubGhzGroupEngine {
             )
         }
 
-        val sortedGroups = groups.sortedWith(
-            compareByDescending<SubGhzRemoteGroup> { it.isPinned }
-                .thenBy { it.displayName.lowercase(Locale.ROOT) }
-        )
-        return sortedGroups to standalone
+        groups.sortWith(GROUP_COMPARATOR)
+        return groups to standalone
     }
 
     /**
@@ -946,19 +1009,53 @@ object SubGhzGroupEngine {
         template: SubGhzRemoteTemplate? = null,
         templateSlots: List<SubGhzTemplateSlot> = emptyList(),
     ): SubGhzRemoteGroup {
-        val pinned = buttons.any { it.item.isPinned } || shell?.pinned == true
-        val room = buttons.firstNotNullOfOrNull { it.item.room } ?: shell?.room
-        val note = shell?.note?.trim()?.takeIf { it.isNotEmpty() }
-            ?: buttons.firstNotNullOfOrNull { it.item.note?.trim()?.takeIf(String::isNotEmpty) }
-        val imagePath = shell?.resolvedImagePath?.takeIf { it.isNotBlank() }
-            ?: buttons.firstNotNullOfOrNull { it.item.imagePath?.takeIf(String::isNotBlank) }
-        val category = buttons.firstOrNull()?.item?.category ?: DeviceCategory.FLIPPER_KEYS
-        val freqs = buttons.mapNotNull { it.info.frequencyMhzLabel }.distinct()
-        val protos = buttons.mapNotNull { if (it.info.isRaw) "RAW" else it.info.protocol }.distinct()
-        val radioPrefix = buildList {
-            if (freqs.size == 1) add(freqs.first())
-            if (protos.size == 1) add(protos.first())
-        }.joinToString(" ")
+        var pinned = shell?.pinned == true
+        var room: String? = null
+        var note: String? = shell?.note?.trim()?.takeIf { it.isNotEmpty() }
+        var imagePath: String? = shell?.resolvedImagePath?.takeIf { it.isNotBlank() }
+        var uniqueFreqHz = 0L
+        var multiFreq = false
+        var uniqueFreqLabel: String? = null
+        var uniqueProto: String? = null
+        var multiProto = false
+
+        for (i in buttons.indices) {
+            val btn = buttons[i]
+            val item = btn.item
+            if (!pinned && item.isPinned) pinned = true
+            if (room == null && item.room != null) room = item.room
+            if (note == null) {
+                val n = item.note?.trim()
+                if (!n.isNullOrEmpty()) note = n
+            }
+            if (imagePath == null) {
+                val p = item.imagePath
+                if (!p.isNullOrBlank()) imagePath = p
+            }
+            val info = btn.info
+            val hz = info.frequencyHz
+            if (!multiFreq && hz != null && hz > 0L) {
+                if (uniqueFreqHz == 0L) {
+                    uniqueFreqHz = hz
+                    uniqueFreqLabel = info.frequencyMhzLabel
+                } else if (hz != uniqueFreqHz) {
+                    val lbl = info.frequencyMhzLabel
+                    if (lbl != uniqueFreqLabel) multiFreq = true
+                }
+            }
+            val proto = if (info.isRaw) "RAW" else info.protocol
+            if (!multiProto && proto != null) {
+                if (uniqueProto == null) {
+                    uniqueProto = proto
+                } else if (proto != uniqueProto) {
+                    multiProto = true
+                }
+            }
+        }
+        if (room == null) room = shell?.room
+        val category = if (buttons.isNotEmpty()) buttons[0].item.category else DeviceCategory.FLIPPER_KEYS
+        val singleFreq = if (!multiFreq) uniqueFreqLabel else null
+        val singleProto = if (!multiProto) uniqueProto else null
 
         val summary = when {
             buttons.isEmpty() && templateSlots.isNotEmpty() -> {
@@ -966,16 +1063,26 @@ object SubGhzGroupEngine {
                 "$tplLabel · 0/${templateSlots.size} keys"
             }
             templateSlots.isNotEmpty() && buttons.size < templateSlots.size -> {
-                buildString {
-                    if (radioPrefix.isNotEmpty()) append(radioPrefix).append(" · ")
-                    append("${buttons.size}/${templateSlots.size} keys")
+                val sb = StringBuilder(40)
+                if (singleFreq != null) sb.append(singleFreq)
+                if (singleProto != null) {
+                    if (sb.isNotEmpty()) sb.append(' ')
+                    sb.append(singleProto)
                 }
+                if (sb.isNotEmpty()) sb.append(" · ")
+                sb.append(buttons.size).append('/').append(templateSlots.size).append(" keys")
+                sb.toString()
             }
             else -> {
-                buildString {
-                    if (radioPrefix.isNotEmpty()) append(radioPrefix).append(" · ")
-                    append("${buttons.size} key${if (buttons.size == 1) "" else "s"}")
+                val sb = StringBuilder(40)
+                if (singleFreq != null) sb.append(singleFreq)
+                if (singleProto != null) {
+                    if (sb.isNotEmpty()) sb.append(' ')
+                    sb.append(singleProto)
                 }
+                if (sb.isNotEmpty()) sb.append(" · ")
+                sb.append(buttons.size).append(if (buttons.size == 1) " key" else " keys")
+                sb.toString()
             }
         }
         return SubGhzRemoteGroup(
@@ -995,7 +1102,32 @@ object SubGhzGroupEngine {
         )
     }
 
-    private fun buttonComparator(): Comparator<SubGhzRemoteButton> =
-        compareBy<SubGhzRemoteButton> { it.role.sortOrder }
-            .thenBy { it.label.lowercase(Locale.ROOT) }
+    private val EMPTY_KEY_INFO = SubGhzKeyInfo()
+
+    private val BUTTON_COMPARATOR = Comparator<SubGhzRemoteButton> { a, b ->
+        val rc = a.role.sortOrder - b.role.sortOrder
+        if (rc != 0) rc else compareLowerAscii(a.label, b.label)
+    }
+
+    private val GROUP_COMPARATOR = Comparator<SubGhzRemoteGroup> { a, b ->
+        if (a.isPinned != b.isPinned) return@Comparator if (a.isPinned) -1 else 1
+        compareLowerAscii(a.displayName, b.displayName)
+    }
+
+    private fun compareLowerAscii(a: String, b: String): Int {
+        val minLen = minOf(a.length, b.length)
+        for (i in 0 until minLen) {
+            val ca = a[i]
+            val cb = b[i]
+            if (ca.code >= 128 || cb.code >= 128) {
+                return a.lowercase(Locale.ROOT).compareTo(b.lowercase(Locale.ROOT))
+            }
+            val la = if (ca in 'A'..'Z') ca.code + 32 else ca.code
+            val lb = if (cb in 'A'..'Z') cb.code + 32 else cb.code
+            if (la != lb) return la - lb
+        }
+        return a.length - b.length
+    }
+
+    private fun buttonComparator(): Comparator<SubGhzRemoteButton> = BUTTON_COMPARATOR
 }

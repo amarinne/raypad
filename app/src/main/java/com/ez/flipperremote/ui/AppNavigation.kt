@@ -43,11 +43,14 @@ data class AppBackStack(
     }
 
     /**
-     * Replaces an active Add / Setup chain with `Devices → target` so Back from
-     * a newly created item lands cleanly on Devices rather than returning into setup.
+     * Replaces an active Add / Setup or stale detail chain with `Devices → target` so Back from
+     * a newly created or externally launched item lands cleanly on Devices.
      */
-    fun finishSetupTo(target: AppRoute): AppBackStack =
-        AppBackStack(listOf(AppRoute.Devices, target), lastTransitionWasPop = false)
+    fun finishSetupTo(target: AppRoute): AppBackStack {
+        val desired = listOf(AppRoute.Devices, target)
+        if (entries == desired) return this
+        return AppBackStack(desired, lastTransitionWasPop = false)
+    }
 
     /**
      * Pops back to the most recent occurrence of [target] if it already exists on the stack,
@@ -59,6 +62,23 @@ data class AppBackStack(
             AppBackStack(entries.subList(0, idx + 1), lastTransitionWasPop = true)
         } else {
             finishSetupTo(target)
+        }
+    }
+
+    /**
+     * Pops back to the most recent occurrence of [target] if it is already on the stack,
+     * otherwise pushes [target] on top. Prevents bouncing chains such as `Card → Settings → Card`.
+     */
+    fun pushOrPopTo(target: AppRoute): AppBackStack {
+        val idx = entries.lastIndexOf(target)
+        return if (idx >= 0) {
+            if (idx == entries.lastIndex) {
+                this
+            } else {
+                AppBackStack(entries.subList(0, idx + 1), lastTransitionWasPop = true)
+            }
+        } else {
+            push(target)
         }
     }
 

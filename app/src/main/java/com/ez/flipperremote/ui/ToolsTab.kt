@@ -881,7 +881,11 @@ private fun ToolsIrOutputPanel(
     var hubType by remember(status.wifiHub.type) { mutableStateOf(status.wifiHub.type) }
     var hubHost by remember(status.wifiHub.host) { mutableStateOf(status.wifiHub.host) }
 
-    val statusLabel = when (status.selectedMode) {
+    val isReady = status.isLoaded && status.resolvedMode != null
+
+    val statusLabel = if (!status.isLoaded) {
+        "Checking"
+    } else when (status.selectedMode) {
         IrOutputMode.AUTO -> when (status.resolvedMode) {
             IrOutputMode.BUILT_IN -> "Using Phone IR"
             IrOutputMode.FLIPPER_BLE -> "Using ${status.flipperBleName ?: "Flipper Bluetooth"}"
@@ -964,7 +968,8 @@ private fun ToolsIrOutputPanel(
 
     val needsUsbPermission = needsFlipperPerm || needsDonglePerm
 
-    val showInlineScan = !status.hasAnyReady &&
+    val showInlineScan = status.isLoaded &&
+        !isReady &&
         !needsBlePermission &&
         !needsUsbPermission &&
         status.selectedMode != IrOutputMode.BUILT_IN &&
@@ -987,7 +992,7 @@ private fun ToolsIrOutputPanel(
                     .size(7.dp)
                     .clip(CircleShape)
                     .background(
-                        if (status.hasAnyReady) {
+                        if (isReady) {
                             MaterialTheme.colorScheme.secondary
                         } else {
                             MaterialTheme.colorScheme.outlineVariant
@@ -997,7 +1002,7 @@ private fun ToolsIrOutputPanel(
             Text(
                 text = statusLabel,
                 style = MaterialTheme.typography.bodySmall,
-                color = if (status.hasAnyReady) {
+                color = if (isReady) {
                     MaterialTheme.colorScheme.secondary
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -1016,7 +1021,7 @@ private fun ToolsIrOutputPanel(
                 selected = status.selectedMode,
                 options = modeOptions,
                 onSelect = onSelectMode,
-                triggerLeadingDotColor = if (status.hasAnyReady) {
+                triggerLeadingDotColor = if (isReady) {
                     MaterialTheme.colorScheme.secondary
                 } else {
                     MaterialTheme.colorScheme.outlineVariant
@@ -1027,7 +1032,7 @@ private fun ToolsIrOutputPanel(
             )
             FilledTonalButton(
                 onClick = onTestPulse,
-                enabled = status.hasAnyReady,
+                enabled = isReady,
                 colors = appTonalButtonColors(),
                 shape = RoundedCornerShape(14.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),

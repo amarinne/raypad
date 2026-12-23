@@ -148,4 +148,106 @@ class AppNavigationTest {
         assertEquals(listOf(AppRoute.Devices, AppRoute.Remote("infrared/Fan.ir")), removedTop.entries)
         assertFalse(isForwardNavigation(onIdentify, removedTop))
     }
+
+    @Test
+    fun finishSetupToReplacesPreviousRemoteAndPreservesAlreadyOpenTarget() {
+        val onRemoteA = AppBackStack().push(AppRoute.Remote("infrared/TV.ir"))
+
+        // Opening another remote externally replaces Remote(A) instead of stacking Remote(A) -> Remote(B)
+        val switchedToB = onRemoteA.finishSetupTo(AppRoute.Remote("infrared/AC.ir"))
+        assertEquals(listOf(AppRoute.Devices, AppRoute.Remote("infrared/AC.ir")), switchedToB.entries)
+        assertEquals(AppRoute.Devices, switchedToB.pop().current)
+
+        // Re-opening the already active remote is a no-op on the back stack
+        val reopenedB = switchedToB.finishSetupTo(AppRoute.Remote("infrared/AC.ir"))
+        assertEquals(switchedToB, reopenedB)
+    }
+
+    @Test
+    fun remoteRouteSyncNeverHijacksActiveRemoteWhileExitingAndRetainsLastRenderedFrame() {
+        // Exiting remote must never trigger syncActiveRemoteForRoute even when activeRemote switches away
+        assertFalse(
+            shouldSyncRemoteRoute(
+                isCurrentRoute = false,
+                hasBackingItem = true,
+                hasMatchingActiveRemote = false,
+            ),
+        )
+        // Active remote loads only when current, backed by a library item, and not yet matching
+        assertTrue(
+            shouldSyncRemoteRoute(
+                isCurrentRoute = true,
+                hasBackingItem = true,
+                hasMatchingActiveRemote = false,
+            ),
+        )
+        assertFalse(
+            shouldSyncRemoteRoute(
+                isCurrentRoute = true,
+                hasBackingItem = true,
+                hasMatchingActiveRemote = true,
+            ),
+        )
+        assertFalse(
+            shouldSyncRemoteRoute(
+                isCurrentRoute = true,
+                hasBackingItem = false,
+                hasMatchingActiveRemote = false,
+            ),
+        )
+
+        val itemA = com.ez.flipperremote.model.SavedItem(
+            id = "infrared/TV.ir",
+            kind = com.ez.flipperremote.model.ItemKind.IR,
+            title = "TV",
+            fileName = "TV.ir",
+            absolutePath = "/tmp/infrared/TV.ir",
+            subtitleDetail = "IR",
+        )
+        val itemB = itemA.copy(
+            id = "infrared/AC.ir",
+            title = "AC",
+            fileName = "AC.ir",
+            absolutePath = "/tmp/infrared/AC.ir",
+        )
+        val detailA = ActiveRemoteDetail(item = itemA, signals = emptyList())
+        val detailB = ActiveRemoteDetail(item = itemB, signals = emptyList())
+
+        // While Remote(A) exits and activeRemote becomes Remote(B), Remote(A) keeps displaying detailA
+        assertEquals(detailA, resolveDisplayedRemoteDetail(itemA.id, activeRemote = detailB, lastRendered = detailA))
+        // When activeRemote clears (e.g. deletion exit), Remote(A) still keeps displaying detailA
+        assertEquals(detailA, resolveDisplayedRemoteDetail(itemA.id, activeRemote = null, lastRendered = detailA))
+        // Live matching activeRemote takes precedence over stale cache
+        val updatedA = detailA.copy(showRawList = true)
+        assertEquals(updatedA, resolveDisplayedRemoteDetail(itemA.id, activeRemote = updatedA, lastRendered = detailA))
+    }
+
+    @Test
+    fun pushOrPopToPreventsDuplicateCardAndSettingsBounceChains() {
+        val onCardThenSettings = AppBackStack()
+            .push(AppRoute.Card("nfc/office.nfc"))
+            .pushOrPopTo(AppRoute.Settings)
+        assertEquals(
+            listOf(AppRoute.Devices, AppRoute.Card("nfc/office.nfc"), AppRoute.Settings),
+            onCardThenSettings.entries,
+        )
+        assertTrue(isForwardNavigation(AppBackStack().push(AppRoute.Card("nfc/office.nfc")), onCardThenSettings))
+
+        // Re-opening Card(office) from Settings pops back to existing Card instead of stacking a duplicate
+        val poppedToCard = onCardThenSettings.pushOrPopTo(AppRoute.Card("nfc/office.nfc"))
+        assertEquals(listOf(AppRoute.Devices, AppRoute.Card("nfc/office.nfc")), poppedToCard.entries)
+        assertFalse(isForwardNavigation(onCardThenSettings, poppedToCard))
+
+        // Tapping Settings while already on Settings is a no-op
+        assertEquals(onCardThenSettings, onCardThenSettings.pushOrPopTo(AppRoute.Settings))
+
+        // Opening an unstacked Card from a Remote pushes normally so Back returns to the Remote
+        val onRemote = AppBackStack().push(AppRoute.Remote("infrared/TV.ir"))
+        val pushedCard = onRemote.pushOrPopTo(AppRoute.Card("nfc/office.nfc"))
+        assertEquals(
+            listOf(AppRoute.Devices, AppRoute.Remote("infrared/TV.ir"), AppRoute.Card("nfc/office.nfc")),
+            pushedCard.entries,
+        )
+        assertTrue(isForwardNavigation(onRemote, pushedCard))
+    }
 }

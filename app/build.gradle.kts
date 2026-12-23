@@ -1,3 +1,10 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
 import java.security.KeyStore
 import java.security.KeyStoreException
 import java.security.PrivateKey
@@ -14,10 +21,10 @@ android {
     namespace = "com.ez.flipperremote"
     compileSdk = 37
 
-    val keystorePath = System.getenv("SIGNING_KEYSTORE_FILE")
-    val releaseStorePassword = System.getenv("SIGNING_STORE_PASSWORD")
-    val releaseKeyAlias = System.getenv("SIGNING_KEY_ALIAS")
-    val releaseKeyPassword = System.getenv("SIGNING_KEY_PASSWORD")
+    val keystorePath = providers.environmentVariable("SIGNING_KEYSTORE_FILE").orNull
+    val releaseStorePassword = providers.environmentVariable("SIGNING_STORE_PASSWORD").orNull
+    val releaseKeyAlias = providers.environmentVariable("SIGNING_KEY_ALIAS").orNull
+    val releaseKeyPassword = providers.environmentVariable("SIGNING_KEY_PASSWORD").orNull
     var releaseKeystoreValid = false
     var releaseSigningError = "release signing credentials are missing"
     if (!keystorePath.isNullOrBlank() &&
@@ -40,13 +47,16 @@ android {
         }
     }
 
-    gradle.taskGraph.whenReady {
-        val packagesRelease = allTasks.any { task ->
-            task.project == project && task.name.lowercase(Locale.ROOT)
-                .matches(Regex("(assemble|package|bundle).*release.*"))
-        }
-        if (packagesRelease && !releaseKeystoreValid) {
-            throw GradleException("RayPad: $releaseSigningError; refusing to create release artifacts.")
+    val releaseSigningValid = releaseKeystoreValid
+    val releaseSigningErrorMsg = releaseSigningError
+    tasks.matching { task ->
+        task.name.lowercase(Locale.ROOT).matches(Regex("(assemble|package|bundle).*release.*")) ||
+            task.name == "preReleaseBuild"
+    }.configureEach {
+        doFirst {
+            if (!releaseSigningValid) {
+                throw GradleException("RayPad: $releaseSigningErrorMsg; refusing to create release artifacts.")
+            }
         }
     }
 
@@ -54,8 +64,8 @@ android {
         applicationId = "com.ez.raypad"
         minSdk = 26
         targetSdk = 35
-        versionCode = 101
-        versionName = "1.0.1"
+        versionCode = 102
+        versionName = "1.0.2"
     }
 
     signingConfigs {
@@ -116,7 +126,7 @@ android {
 }
 
 composeCompiler {
-    if (project.findProperty("composeCompilerReports") == "true") {
+    if (providers.gradleProperty("composeCompilerReports").orNull == "true") {
         reportsDestination = layout.buildDirectory.dir("compose_compiler")
         metricsDestination = layout.buildDirectory.dir("compose_compiler")
     }
@@ -137,20 +147,24 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
 }
 
+val runPerfBenchProp = providers.systemProperty("runPerfBench").orElse("false").get()
 tasks.withType<Test>().configureEach {
-    systemProperty("runPerfBench", System.getProperty("runPerfBench") ?: "false")
-    if (System.getProperty("runPerfBench") == "true") {
+    systemProperty("runPerfBench", runPerfBenchProp)
+    if (runPerfBenchProp == "true") {
         testLogging {
             showStandardStreams = true
         }
     }
 }
 
-val verifyReleaseApkAssets = tasks.register("verifyReleaseApkAssets") {
-    group = "verification"
-    description = "Verifies assets/irdb-index.json is packaged inside the release APK."
-    doLast {
-        val apk = layout.buildDirectory.file("outputs/apk/release/app-release.apk").get().asFile
+abstract class VerifyReleaseApkAssetsTask : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val releaseApk: RegularFileProperty
+
+    @TaskAction
+    fun verify() {
+        val apk = releaseApk.get().asFile
         if (!apk.isFile) {
             throw GradleException("Expected release APK at ${apk.absolutePath}")
         }
@@ -162,6 +176,12 @@ val verifyReleaseApkAssets = tasks.register("verifyReleaseApkAssets") {
             }
         }
     }
+}
+
+val verifyReleaseApkAssets = tasks.register<VerifyReleaseApkAssetsTask>("verifyReleaseApkAssets") {
+    group = "verification"
+    description = "Verifies assets/irdb-index.json is packaged inside the release APK."
+    releaseApk.set(layout.buildDirectory.file("outputs/apk/release/app-release.apk"))
 }
 
 tasks.matching { it.name == "assembleRelease" }.configureEach {

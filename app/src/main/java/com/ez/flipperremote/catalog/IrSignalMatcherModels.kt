@@ -69,18 +69,23 @@ data class ParsedCommandKey(
             '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
         )
 
-        internal fun parseHexByte(s: String, offset: Int): Int {
-            if (offset + 1 >= s.length) return -1
-            val hi = hexDigit(s[offset])
-            val lo = hexDigit(s[offset + 1])
-            return if (hi >= 0 && lo >= 0) (hi shl 4) or lo else -1
+        internal val HEX_VAL = ByteArray(128) { i ->
+            when (i.toChar()) {
+                in '0'..'9' -> (i - '0'.code).toByte()
+                in 'A'..'F' -> (i - 'A'.code + 10).toByte()
+                in 'a'..'f' -> (i - 'a'.code + 10).toByte()
+                else -> -1
+            }
         }
 
-        private fun hexDigit(c: Char): Int = when (c) {
-            in '0'..'9' -> c - '0'
-            in 'A'..'F' -> c - 'A' + 10
-            in 'a'..'f' -> c - 'a' + 10
-            else -> -1
+        internal fun parseHexByte(s: String, offset: Int): Int {
+            if (offset + 1 >= s.length) return -1
+            val c0 = s[offset].code
+            val c1 = s[offset + 1].code
+            if ((c0 or c1) >= 128) return -1
+            val hi = HEX_VAL[c0].toInt()
+            val lo = HEX_VAL[c1].toInt()
+            return if ((hi or lo) >= 0) (hi shl 4) or lo else -1
         }
     }
 }
@@ -95,6 +100,46 @@ data class RawWaveformSignature(
     val long100: Int,
     val bitsHex: String,
 ) {
+    /**
+     * MSB-aligned 64-bit packed bitstream for fast XOR+popcnt similarity.
+     * [packedNibbles] is `bitsHex.length` (0..16) when all characters are valid hex digits,
+     * or `-1` when fallback nibble-by-nibble comparison is required.
+     */
+    internal val bits64: Long
+    internal val packedNibbles: Int
+
+    init {
+        val len = bitsHex.length
+        if (len <= 16) {
+            var acc = 0L
+            var ok = true
+            val hexTable = ParsedCommandKey.HEX_VAL
+            for (i in 0 until len) {
+                val c = bitsHex[i].code
+                if (c >= 128) {
+                    ok = false
+                    break
+                }
+                val v = hexTable[c].toInt()
+                if (v < 0) {
+                    ok = false
+                    break
+                }
+                acc = acc or (v.toLong() shl (60 - (i shl 2)))
+            }
+            if (ok) {
+                bits64 = acc
+                packedNibbles = len
+            } else {
+                bits64 = 0L
+                packedNibbles = -1
+            }
+        } else {
+            bits64 = 0L
+            packedNibbles = -1
+        }
+    }
+
     fun toCompactString(): String = "$enc:$bitCount:$hdrMark100:$hdrSpace100:$short100:$long100:$bitsHex"
 
     companion object {
@@ -109,19 +154,27 @@ data class RawWaveformSignature(
             return value
         }
 
-        fun parse(encoded: String): RawWaveformSignature? {
+        fun parse(encoded: String): RawWaveformSignature? = parseBounded(encoded, encoded.length)
+
+        internal fun parseToken(token: String): RawWaveformSignature? {
+            val at = token.indexOf('@')
+            return parseBounded(token, if (at > 0) at else token.length)
+        }
+
+        private fun parseBounded(encoded: String, limit: Int): RawWaveformSignature? {
+            if (limit < 13) return null
             val c1 = encoded.indexOf(':')
-            if (c1 != 1) return null
+            if (c1 != 1 || c1 >= limit) return null
             val c2 = encoded.indexOf(':', c1 + 1)
-            if (c2 < 0) return null
+            if (c2 < 0 || c2 >= limit) return null
             val c3 = encoded.indexOf(':', c2 + 1)
-            if (c3 < 0) return null
+            if (c3 < 0 || c3 >= limit) return null
             val c4 = encoded.indexOf(':', c3 + 1)
-            if (c4 < 0) return null
+            if (c4 < 0 || c4 >= limit) return null
             val c5 = encoded.indexOf(':', c4 + 1)
-            if (c5 < 0) return null
+            if (c5 < 0 || c5 >= limit) return null
             val c6 = encoded.indexOf(':', c5 + 1)
-            if (c6 < 0 || c6 + 1 >= encoded.length) return null
+            if (c6 < 0 || c6 + 1 >= limit) return null
 
             val enc = encoded[0]
             val bitCount = parseIntSlice(encoded, c1 + 1, c2)
@@ -131,8 +184,16 @@ data class RawWaveformSignature(
             val longQ = parseIntSlice(encoded, c5 + 1, c6)
             if (bitCount < 0 || hdrM < 0 || hdrS < 0 || shortQ < 0 || longQ < 0) return null
             val c7 = encoded.indexOf(':', c6 + 1)
-            val rawBits = if (c7 < 0) encoded.substring(c6 + 1) else encoded.substring(c6 + 1, c7)
-            val bits = if (rawBits.all { it !in 'a'..'f' }) rawBits else rawBits.uppercase(Locale.ROOT)
+            val bitsEnd = if (c7 in (c6 + 1) until limit) c7 else limit
+            var hasLower = false
+            for (i in (c6 + 1) until bitsEnd) {
+                if (encoded[i] in 'a'..'f') {
+                    hasLower = true
+                    break
+                }
+            }
+            val rawBits = encoded.substring(c6 + 1, bitsEnd)
+            val bits = if (!hasLower) rawBits else rawBits.uppercase(Locale.ROOT)
             return RawWaveformSignature(enc, bitCount, hdrM, hdrS, shortQ, longQ, bits)
         }
     }

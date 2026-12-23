@@ -20,9 +20,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "NfcBroadcastService"
 
@@ -37,10 +39,12 @@ class NfcBroadcastService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        activeServiceRef.set(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         isRunning = true
+        activeServiceRef.set(this)
         NfcBroadcastNotifier.ensureChannel(this)
         val app = application as? FlipperRemoteApp
         val controller = app?.nfcController
@@ -48,9 +52,8 @@ class NfcBroadcastService : Service() {
         val isWidgetToggleAction = intent?.action == ACTION_WIDGET_NFC_TOGGLE
         val widgetItemId = intent?.getStringExtra(EXTRA_WIDGET_NFC_ITEM_ID).orEmpty()
 
-        val latestId = synchronized(serviceLock) {
+        synchronized(serviceLock) {
             latestStartId = startId
-            startId
         }
         val resolvedSpec = controller?.currentBroadcastNotificationSpec()
             ?: controller?.peekOrphanBroadcastNotificationSpec()
@@ -86,85 +89,61 @@ class NfcBroadcastService : Service() {
 
         if (isStopAction) {
             if (controller == null) {
-                if (promoted) {
+                if (promoted && !actionQueue.hasPendingActions()) {
                     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 }
-                stopSelf(startId)
+                if (!actionQueue.hasPendingActions()) stopSelf(startId)
                 return START_NOT_STICKY
             }
-            if (actionInProgress.compareAndSet(false, true)) {
-                stopScope.launch {
-                    withContext(NonCancellable) {
-                        try {
-                            controller.stopEmulation()
-                            QuickIrWidgetProvider.updateAllWidgetsNow(applicationContext)
-                            RemotePadWidgetProvider.updateAllWidgetsNow(applicationContext)
-                        } finally {
-                            actionInProgress.set(false)
-                            val stopTargetId = synchronized(serviceLock) { latestStartId }
-                            if (controller.currentBroadcastNotificationSpec() == null && stopTargetId == latestId) {
-                                runCatching {
-                                    ServiceCompat.stopForeground(
-                                        this@NfcBroadcastService,
-                                        ServiceCompat.STOP_FOREGROUND_REMOVE,
-                                    )
-                                }
-                                stopSelf(stopTargetId)
-                            }
-                        }
-                    }
-                }
-            }
+            val appCtx = applicationContext
+            actionQueue.enqueue(
+                runAction = {
+                    controller.stopEmulation()
+                    QuickIrWidgetProvider.updateAllWidgetsNow(appCtx)
+                    RemotePadWidgetProvider.updateAllWidgetsNow(appCtx)
+                },
+                onQueueDrained = {
+                    reconcileServiceAfterActions(controller)
+                },
+            )
             return START_NOT_STICKY
         }
 
         if (isWidgetToggleAction) {
             if (app == null || controller == null || widgetItemId.isBlank()) {
-                if (promoted) {
+                if (promoted && !actionQueue.hasPendingActions()) {
                     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 }
-                stopSelf(startId)
+                if (!actionQueue.hasPendingActions()) stopSelf(startId)
                 return START_NOT_STICKY
             }
-            if (actionInProgress.compareAndSet(false, true)) {
-                stopScope.launch {
-                    withContext(NonCancellable) {
-                        try {
-                            if (app.libraryRepository.items.value.isEmpty()) {
-                                app.libraryRepository.reload()
-                            }
-                            val target = app.libraryRepository.items.value
-                                .firstOrNull { it.id == widgetItemId && it.kind == ItemKind.NFC }
-                            if (target != null) {
-                                val content = app.libraryRepository.readContent(target).orEmpty()
-                                QuickIrWidgetProvider.executeNfcWidgetAction(applicationContext, app, target, content)
-                            }
-                        } finally {
-                            actionInProgress.set(false)
-                            val stopTargetId = synchronized(serviceLock) { latestStartId }
-                            val activeSpec = controller.currentBroadcastNotificationSpec()
-                                ?: controller.peekOrphanBroadcastNotificationSpec()
-                            if (activeSpec == null && stopTargetId == latestId) {
-                                runCatching {
-                                    ServiceCompat.stopForeground(
-                                        this@NfcBroadcastService,
-                                        ServiceCompat.STOP_FOREGROUND_REMOVE,
-                                    )
-                                }
-                                stopSelf(stopTargetId)
-                            }
-                        }
+            val appCtx = applicationContext
+            actionQueue.enqueue(
+                runAction = {
+                    if (app.libraryRepository.items.value.isEmpty()) {
+                        app.libraryRepository.reload()
                     }
-                }
-            }
+                    val target = app.libraryRepository.items.value
+                        .firstOrNull { it.id == widgetItemId && it.kind == ItemKind.NFC }
+                    if (target != null) {
+                        val content = app.libraryRepository.readContent(target).orEmpty()
+                        QuickIrWidgetProvider.executeNfcWidgetAction(appCtx, app, target, content)
+                    }
+                },
+                onQueueDrained = {
+                    reconcileServiceAfterActions(controller)
+                },
+            )
             return START_NOT_STICKY
         }
 
         if (!promoted || resolvedSpec == null) {
-            if (promoted) {
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            if (!actionQueue.hasPendingActions()) {
+                if (promoted) {
+                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                }
+                stopSelf(startId)
             }
-            stopSelf(startId)
             return START_NOT_STICKY
         }
 
@@ -184,8 +163,52 @@ class NfcBroadcastService : Service() {
     }
 
     override fun onDestroy() {
+        activeServiceRef.compareAndSet(this, null)
         isRunning = false
         super.onDestroy()
+    }
+
+    internal class SerializedActionQueue(scope: CoroutineScope) {
+        private class QueuedAction(
+            val runAction: suspend () -> Unit,
+            val onQueueDrained: () -> Unit,
+        )
+
+        private val pendingCount = AtomicInteger(0)
+        private val channel = Channel<QueuedAction>(Channel.UNLIMITED)
+
+        init {
+            scope.launch {
+                for (item in channel) {
+                    withContext(NonCancellable) {
+                        try {
+                            runCatching { item.runAction() }.onFailure { err ->
+                                runCatching { Log.w(TAG, "Serialized NFC service action failed", err) }
+                            }
+                        } finally {
+                            if (pendingCount.decrementAndGet() == 0) {
+                                runCatching { item.onQueueDrained() }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fun hasPendingActions(): Boolean = pendingCount.get() > 0
+
+        fun enqueue(
+            runAction: suspend () -> Unit,
+            onQueueDrained: () -> Unit,
+        ) {
+            pendingCount.incrementAndGet()
+            val res = channel.trySend(QueuedAction(runAction, onQueueDrained))
+            if (res.isFailure) {
+                if (pendingCount.decrementAndGet() == 0) {
+                    onQueueDrained()
+                }
+            }
+        }
     }
 
     companion object {
@@ -194,8 +217,35 @@ class NfcBroadcastService : Service() {
         internal const val EXTRA_SESSION_GENERATION = "extra_nfc_session_generation"
         private val serviceLock = Any()
         private var latestStartId: Int = -1
+        private val activeServiceRef = AtomicReference<NfcBroadcastService?>(null)
         private val stopScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        private val actionInProgress = AtomicBoolean(false)
+        private val actionQueue = SerializedActionQueue(stopScope)
+
+        private fun reconcileServiceAfterActions(controller: PhoneNfcController) {
+            if (actionQueue.hasPendingActions()) return
+            val stopTargetId = synchronized(serviceLock) { latestStartId }
+            val activeSpec = controller.currentBroadcastNotificationSpec()
+                ?: controller.peekOrphanBroadcastNotificationSpec()
+            if (actionQueue.hasPendingActions()) return
+            val service = activeServiceRef.get()
+            if (activeSpec == null) {
+                if (service != null) {
+                    runCatching {
+                        ServiceCompat.stopForeground(
+                            service,
+                            ServiceCompat.STOP_FOREGROUND_REMOVE,
+                        )
+                    }
+                    if (stopTargetId >= 0) {
+                        service.stopSelf(stopTargetId)
+                    } else {
+                        service.stopSelf()
+                    }
+                }
+            } else {
+                controller.refreshBroadcastNotification()
+            }
+        }
 
         @Volatile
         var isRunning: Boolean = false

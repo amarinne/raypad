@@ -55,6 +55,7 @@ import com.ez.flipperremote.model.ItemKind
 import com.ez.flipperremote.model.PersistedAcState
 import com.ez.flipperremote.model.SavedItem
 import kotlinx.coroutines.delay
+import java.util.Collections
 import java.util.Locale
 
 @Immutable
@@ -68,11 +69,33 @@ data class RemoteMetaLine(
     val isEmpty: Boolean
         get() = prefixParts.isEmpty() && liveLabel == null && suffixParts.isEmpty()
 
-    fun plainText(): String = buildList {
-        addAll(prefixParts)
-        liveLabel?.let(::add)
-        addAll(suffixParts)
-    }.joinToString(" · ")
+    fun plainText(): String {
+        val pSize = prefixParts.size
+        val sSize = suffixParts.size
+        val live = liveLabel
+        if (live == null && sSize == 0) {
+            if (pSize == 0) return ""
+            if (pSize == 1) return prefixParts[0]
+        } else if (pSize == 0 && sSize == 0) {
+            return live ?: ""
+        } else if (pSize == 0 && live == null && sSize == 1) {
+            return suffixParts[0]
+        }
+        val sb = StringBuilder(48)
+        for (i in 0 until pSize) {
+            if (sb.isNotEmpty()) sb.append(" · ")
+            sb.append(prefixParts[i])
+        }
+        if (live != null) {
+            if (sb.isNotEmpty()) sb.append(" · ")
+            sb.append(live)
+        }
+        for (i in 0 until sSize) {
+            if (sb.isNotEmpty()) sb.append(" · ")
+            sb.append(suffixParts[i])
+        }
+        return sb.toString()
+    }
 }
 
 object RemoteDisplayFormat {
@@ -152,7 +175,7 @@ object RemoteDisplayFormat {
         cleanedTitle: String = displayTitle(item.title, item.category),
     ): RemoteMetaLine {
         val roomTrim = item.room?.trim()
-        val prefix = if (!roomTrim.isNullOrEmpty()) listOf(roomTrim) else emptyList()
+        val prefix = if (!roomTrim.isNullOrEmpty()) Collections.singletonList(roomTrim) else emptyList()
 
         when (item.kind) {
             ItemKind.IR -> {
@@ -179,13 +202,13 @@ object RemoteDisplayFormat {
                         liveIsOrange = acState?.power == true,
                     )
                 }
-                return RemoteMetaLine(prefixParts = prefix)
+                return if (prefix.isEmpty()) EMPTY_META_LINE else RemoteMetaLine(prefixParts = prefix)
             }
 
             ItemKind.NFC -> {
                 val dot = item.subtitleDetail.indexOf('·')
                 val uid = if (dot >= 0) item.subtitleDetail.substring(dot + 1).trim() else ""
-                val suffix = if (uid.isNotEmpty()) listOf(uid) else emptyList()
+                val suffix = if (uid.isNotEmpty()) Collections.singletonList(uid) else emptyList()
                 return when {
                     isActiveHce -> RemoteMetaLine(
                         prefixParts = prefix,
@@ -202,7 +225,7 @@ object RemoteDisplayFormat {
                     else -> {
                         val detail = item.subtitleDetail.trim()
                         val parts = if (detail.isNotEmpty() && !detail.equals("NFC card", ignoreCase = true)) {
-                            if (prefix.isEmpty()) listOf(detail) else listOf(prefix[0], detail)
+                            if (prefix.isEmpty()) Collections.singletonList(detail) else listOf(prefix[0], detail)
                         } else {
                             prefix
                         }
@@ -213,9 +236,13 @@ object RemoteDisplayFormat {
 
             ItemKind.SUB_GHZ, ItemKind.RFID, ItemKind.I_BUTTON -> {
                 val rawSub = item.subtitleDetail
-                val cleaned = rawSub.replace(" · Official Flipper", "").replace(" · Flipper", "").trim()
+                val cleaned = if (rawSub.contains("Flipper")) {
+                    rawSub.replace(" · Official Flipper", "").replace(" · Flipper", "").trim()
+                } else {
+                    rawSub.trim()
+                }
                 val suffix = if (cleaned.isNotEmpty() && !cleaned.equals(cleanedTitle, ignoreCase = true)) {
-                    listOf(cleaned)
+                    Collections.singletonList(cleaned)
                 } else {
                     emptyList()
                 }
@@ -223,6 +250,8 @@ object RemoteDisplayFormat {
             }
         }
     }
+
+    private val EMPTY_META_LINE = RemoteMetaLine()
 
     fun formatCount(count: Int): String {
         val negative = count < 0

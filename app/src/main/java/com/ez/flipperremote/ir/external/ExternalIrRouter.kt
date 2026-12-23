@@ -15,9 +15,16 @@ import androidx.core.content.ContextCompat
 import com.ez.flipperremote.ir.IrBurst
 import com.ez.flipperremote.ir.IrOutputBackend
 import com.ez.flipperremote.ir.IrSignal
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -33,7 +40,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
     private val appContext = context.applicationContext
     private val actionUsbIrPermission = "${appContext.packageName}.ACTION_USB_IR_PERMISSION"
-    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
 
     private val builtInAvailable: Boolean by lazy {
         val mgr = appContext.getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager
@@ -46,6 +55,12 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
     private val wifiHub = WifiIrHubTransmitter()
     private val audioIr = AudioIrTransmitter(appContext)
 
+    private val routerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val statusLock = Any()
+    private val initialRefreshReady = CompletableDeferred<Unit>()
+    private val closed = AtomicBoolean(false)
+    private val refreshQueued = AtomicBoolean(false)
+    private val refreshRunning = AtomicBoolean(false)
     private val usbReceiverRegistered = AtomicBoolean(false)
     private val usbEventsReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
@@ -55,34 +70,34 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
                     flipperBle.releaseSessionAsync()
                 }
             }
-            refreshStatus()
+            refreshStatusAsync()
         }
     }
 
-    private val _status = MutableStateFlow(buildStatus())
+    private val _status = MutableStateFlow(IrTransportStatus(isLoaded = false))
     val status: StateFlow<IrTransportStatus> = _status.asStateFlow()
 
     init {
         registerUsbReceiver()
+        refreshStatusAsync()
+    }
+
+    override suspend fun awaitReady() {
+        if (initialRefreshReady.isCompleted || closed.get()) return
+        refreshStatusAsync()
+        withTimeoutOrNull(INITIAL_READY_TIMEOUT_MS) {
+            initialRefreshReady.await()
+        }
     }
 
     override val isExternalAvailable: Boolean
         get() {
-            val st = if (_status.value.selectedMode == IrOutputMode.AUTO && !builtInAvailable) {
-                refreshStatus()
-            } else {
-                _status.value
-            }
+            val st = _status.value
             return st.resolvedMode != null && st.resolvedMode != IrOutputMode.BUILT_IN
         }
 
     override fun shouldHandleTransmit(hasBuiltInIr: Boolean): Boolean {
-        val current = _status.value
-        val st = if (current.selectedMode == IrOutputMode.AUTO && !hasBuiltInIr) {
-            refreshStatus()
-        } else {
-            current
-        }
+        val st = _status.value
         return when (st.selectedMode) {
             IrOutputMode.BUILT_IN -> false
             IrOutputMode.AUTO -> st.resolvedMode != null && st.resolvedMode != IrOutputMode.BUILT_IN
@@ -142,10 +157,33 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
         )
     }
 
-    fun refreshStatus(): IrTransportStatus {
+    fun refreshStatus(): IrTransportStatus = synchronized(statusLock) {
         val st = buildStatus()
         _status.value = st
-        return st
+        initialRefreshReady.complete(Unit)
+        st
+    }
+
+    fun refreshStatusAsync() {
+        if (closed.get()) {
+            initialRefreshReady.complete(Unit)
+            return
+        }
+        refreshQueued.set(true)
+        if (!refreshRunning.compareAndSet(false, true)) return
+        routerScope.launch {
+            try {
+                while (!closed.get() && refreshQueued.getAndSet(false)) {
+                    runCatching { refreshStatus() }
+                }
+            } finally {
+                initialRefreshReady.complete(Unit)
+                refreshRunning.set(false)
+                if (!closed.get() && refreshQueued.get()) {
+                    refreshStatusAsync()
+                }
+            }
+        }
     }
 
     fun setOutputMode(mode: IrOutputMode): IrTransportStatus {
@@ -192,6 +230,9 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
     }
 
     override fun close() {
+        closed.set(true)
+        initialRefreshReady.complete(Unit)
+        routerScope.cancel()
         flipperBle.close()
         if (!usbReceiverRegistered.compareAndSet(true, false)) return
         runCatching { appContext.unregisterReceiver(usbEventsReceiver) }
@@ -274,6 +315,7 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
     }
 
     companion object {
+        private const val INITIAL_READY_TIMEOUT_MS = 2_000L
         private const val PREFS_NAME = "flipper_remote_ir_output"
         private const val KEY_MODE = "mode"
         private const val KEY_WIFI_TYPE = "wifi_type"

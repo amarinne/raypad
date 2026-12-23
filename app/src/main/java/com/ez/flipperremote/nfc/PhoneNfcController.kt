@@ -79,15 +79,17 @@ class PhoneNfcController(private val context: Context) {
     }
 
     suspend fun refreshCapabilitiesAsync(): PhoneNfcCapabilities = withContext(Dispatchers.IO) {
-        val caps = readCapabilities()
-        _capabilities.value = caps
-        if (caps.rootOverrideActive && _state.value is PhoneNfcState.Idle) {
-            recoverRootOverrideStateLocked(caps)
-        } else if (!caps.rootOverrideActive && _state.value is PhoneNfcState.Idle) {
-            _state.value = PhoneNfcState.Idle(capabilities = caps)
+        transitionMutex.withLock {
+            val caps = readCapabilities()
+            _capabilities.value = caps
+            if (caps.rootOverrideActive && _state.value is PhoneNfcState.Idle) {
+                recoverRootOverrideStateLocked(caps)
+            } else if (!caps.rootOverrideActive && _state.value is PhoneNfcState.Idle) {
+                _state.value = PhoneNfcState.Idle(capabilities = caps)
+            }
+            syncBroadcastNotification(stopping = false)
+            caps
         }
-        syncBroadcastNotification(stopping = false)
-        caps
     }
 
     private suspend fun recoverRootOverrideStateLocked(caps: PhoneNfcCapabilities) {
@@ -172,8 +174,12 @@ class PhoneNfcController(private val context: Context) {
     }
 
     fun clearError() {
-        if (_state.value is PhoneNfcState.Error) {
-            _state.value = PhoneNfcState.Idle(capabilities = _capabilities.value)
+        _state.update { current ->
+            if (current is PhoneNfcState.Error) {
+                PhoneNfcState.Idle(capabilities = _capabilities.value)
+            } else {
+                current
+            }
         }
     }
 
@@ -186,25 +192,33 @@ class PhoneNfcController(private val context: Context) {
             onError("Bring RayPad to foreground to scan NFC")
             return
         }
-        if (_state.value is PhoneNfcState.EmulatingHce) {
-            clearHceBridge()
-            _state.value = PhoneNfcState.Idle(capabilities = _capabilities.value)
-            syncBroadcastNotification(stopping = false)
+        if (!transitionMutex.tryLock()) {
+            onError("NFC state is changing; try again in a moment")
+            return
         }
-        val started = tagScanner.startScanning(
-            activity = activity,
-            onScanned = { card ->
-                tagScanner.stopScanning(activity)
-                _isScanning.value = false
-                onScanned(card)
-            },
-            onError = { err ->
-                tagScanner.stopScanning(activity)
-                _isScanning.value = false
-                onError(err)
-            },
-        )
-        _isScanning.value = started
+        try {
+            if (_state.value is PhoneNfcState.EmulatingHce) {
+                clearHceBridge()
+                _state.value = PhoneNfcState.Idle(capabilities = _capabilities.value)
+                syncBroadcastNotification(stopping = false)
+            }
+            val started = tagScanner.startScanning(
+                activity = activity,
+                onScanned = { card ->
+                    tagScanner.stopScanning(activity)
+                    _isScanning.value = false
+                    onScanned(card)
+                },
+                onError = { err ->
+                    tagScanner.stopScanning(activity)
+                    _isScanning.value = false
+                    onError(err)
+                },
+            )
+            _isScanning.value = started
+        } finally {
+            transitionMutex.unlock()
+        }
     }
 
     fun stopScanning() {

@@ -371,7 +371,7 @@ class MainViewModel(
                     val match = list.firstOrNull { it.id == targetId }
                     if (match != null) {
                         pendingOpenItemId = null
-                        openItem(match)
+                        openItemFromExternal(match)
                     } else if (loaded) {
                         pendingOpenItemId = null
                     }
@@ -379,7 +379,7 @@ class MainViewModel(
                 pendingOpenFobKey?.let { targetKey ->
                     if (groups.any { it.groupKey == targetKey }) {
                         pendingOpenFobKey = null
-                        pushRouteInternal(AppRoute.Fob(targetKey))
+                        finishSetupToInternal(AppRoute.Fob(targetKey))
                     } else if (loaded) {
                         pendingOpenFobKey = null
                     }
@@ -394,7 +394,7 @@ class MainViewModel(
                     }
                 }
                 if (loaded) {
-                    syncActiveRemoteIfNeeded(_backStack.value.current)
+                    syncRouteStateIfNeeded(_backStack.value.current)
                 }
                 withContext(Dispatchers.IO) {
                     val widgetSig = list
@@ -448,6 +448,7 @@ class MainViewModel(
                 emit("Migrated $migrated synced Flipper key${if (migrated == 1) "" else "s"} from previous build")
             }
         }
+        syncRouteStateIfNeeded(_backStack.value.current)
     }
 
     fun onAppBackgrounded() {
@@ -591,9 +592,20 @@ class MainViewModel(
         return next
     }
 
-    private fun syncActiveRemoteIfNeeded(route: AppRoute) {
-        if (route is AppRoute.Remote) {
-            devices.syncActiveRemoteForRoute(route.itemId)
+    private fun syncRouteStateIfNeeded(route: AppRoute) {
+        when (route) {
+            is AppRoute.Remote -> devices.syncActiveRemoteForRoute(route.itemId)
+            AppRoute.FindRemote -> catalog.ensureIndexLoaded()
+            AppRoute.IdentifyRemote -> matchRecovery.ensureIdentifyCatalogLoaded()
+            AppRoute.Repair -> matchRecovery.ensureRecoveryInitialized()
+            else -> Unit
+        }
+    }
+
+    internal fun syncActiveRemoteForRoute(itemId: String) {
+        val current = _backStack.value.current
+        if (current is AppRoute.Remote && current.itemId == itemId) {
+            devices.syncActiveRemoteForRoute(itemId)
         }
     }
 
@@ -614,7 +626,7 @@ class MainViewModel(
         matchRecovery.cancelPendingRecoveryOpen()
         stopHardwareForRoute(current)
         val nextStack = updateBackStack { it.pop() }
-        syncActiveRemoteIfNeeded(nextStack.current)
+        syncRouteStateIfNeeded(nextStack.current)
     }
 
     internal fun pruneOrphanedRoute(route: AppRoute) {
@@ -640,11 +652,20 @@ class MainViewModel(
         updateBackStack { it.push(route) }
     }
 
+    private fun pushOrPopToInternal(route: AppRoute) {
+        val prev = _backStack.value.current
+        if (route != AppRoute.FindRemote) catalog.cancelPendingOpenEntry()
+        if (route != AppRoute.Repair) matchRecovery.cancelPendingRecoveryOpen()
+        if (prev != route) stopHardwareForRoute(prev)
+        val nextStack = updateBackStack { it.pushOrPopTo(route) }
+        syncRouteStateIfNeeded(nextStack.current)
+    }
+
     private fun popRouteInternal() {
         val prev = _backStack.value.current
         stopHardwareForRoute(prev)
         val nextStack = updateBackStack { it.pop() }
-        syncActiveRemoteIfNeeded(nextStack.current)
+        syncRouteStateIfNeeded(nextStack.current)
     }
 
     private fun finishSetupToInternal(route: AppRoute) {
@@ -653,7 +674,7 @@ class MainViewModel(
         if (route != AppRoute.Repair) matchRecovery.cancelPendingRecoveryOpen()
         if (prev != route) stopHardwareForRoute(prev)
         val nextStack = updateBackStack { it.finishSetupTo(route) }
-        syncActiveRemoteIfNeeded(nextStack.current)
+        syncRouteStateIfNeeded(nextStack.current)
     }
 
     private fun popToOrFinishToInternal(route: AppRoute) {
@@ -662,7 +683,7 @@ class MainViewModel(
         if (route != AppRoute.Repair) matchRecovery.cancelPendingRecoveryOpen()
         if (prev != route) stopHardwareForRoute(prev)
         val nextStack = updateBackStack { it.popToOrFinishTo(route) }
-        syncActiveRemoteIfNeeded(nextStack.current)
+        syncRouteStateIfNeeded(nextStack.current)
     }
 
     private fun removeRoutesMatchingInternal(pred: (AppRoute) -> Boolean) {
@@ -670,16 +691,16 @@ class MainViewModel(
         val nextStack = updateBackStack { it.removeAll(pred) }
         if (nextStack.current != prev) {
             stopHardwareForRoute(prev)
-            syncActiveRemoteIfNeeded(nextStack.current)
+            syncRouteStateIfNeeded(nextStack.current)
         }
     }
 
     fun openSettings() {
-        pushRouteInternal(AppRoute.Settings)
+        pushOrPopToInternal(AppRoute.Settings)
     }
 
     fun openCardById(cardId: String) {
-        pushRouteInternal(AppRoute.Card(cardId))
+        pushOrPopToInternal(AppRoute.Card(cardId))
     }
 
     fun openItemById(id: String) {
@@ -688,12 +709,22 @@ class MainViewModel(
         val match = library.items.value.firstOrNull { it.id == id }
         if (match != null) {
             pendingOpenItemId = null
-            openItem(match)
+            openItemFromExternal(match)
         } else if (!_initialLibraryLoaded.value) {
             pendingOpenItemId = id
         } else {
             pendingOpenItemId = null
         }
+    }
+
+    private fun openItemFromExternal(item: SavedItem) {
+        val target = when (item.kind) {
+            ItemKind.IR -> AppRoute.Remote(item.id)
+            ItemKind.NFC -> AppRoute.Card(item.id)
+            ItemKind.RFID -> AppRoute.RfidKey(item.id)
+            ItemKind.SUB_GHZ, ItemKind.I_BUTTON -> AppRoute.FlipperKey(item.id)
+        }
+        finishSetupToInternal(target)
     }
 
     fun handoffItemById(id: String) {
@@ -737,7 +768,7 @@ class MainViewModel(
         )
         if (groups.any { it.groupKey == groupKey }) {
             pendingOpenFobKey = null
-            pushRouteInternal(AppRoute.Fob(groupKey))
+            finishSetupToInternal(AppRoute.Fob(groupKey))
         } else if (!_initialLibraryLoaded.value) {
             pendingOpenFobKey = groupKey
         } else {
@@ -1083,7 +1114,10 @@ class MainViewModel(
                     if (saved.kind == ItemKind.IR && _backStack.value.current == AppRoute.IdentifyRemote) {
                         matchRecovery.matchSavedItem(saved)
                     } else if (pendingSlot == null) {
-                        openItem(saved)
+                        if (saved.kind == ItemKind.IR) {
+                            devices.loadRemoteDetail(saved)
+                        }
+                        openItemFromExternal(saved)
                     }
                 },
                 onFailure = { err -> emitError(err.message ?: "Import failed") },

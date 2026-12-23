@@ -1,7 +1,6 @@
 package com.ez.flipperremote.ui
 
 import android.net.Uri
-import android.util.LruCache
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,6 +34,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,28 +65,65 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
+@Immutable
 sealed interface PendingImageChange {
+    @Immutable
     data object Keep : PendingImageChange
+
+    @Immutable
     data object Remove : PendingImageChange
+
+    @Immutable
     data class Replace(val uri: Uri) : PendingImageChange
 }
 
-private object ItemImageBitmapCache {
+internal object ItemImageBitmapCache {
     private const val MAX_CACHE_KB = 16 * 1024 // 16 MiB
+    private val SIZE_BUCKETS = intArrayOf(128, 256, 640, 1280)
 
-    private val cache = object : LruCache<String, ImageBitmap>(MAX_CACHE_KB) {
-        override fun sizeOf(key: String, value: ImageBitmap): Int {
-            val bytes = value.width.toLong() * value.height.toLong() * 4L
-            return (bytes / 1024L).toInt().coerceAtLeast(1)
-        }
+    private val lock = Any()
+    private val cache = LinkedHashMap<String, ImageBitmap>(32, 0.75f, true)
+    private var currentSizeKb = 0
+
+    private fun sizeKbOf(value: ImageBitmap): Int {
+        val bytes = value.width.toLong() * value.height.toLong() * 4L
+        return (bytes / 1024L).toInt().coerceAtLeast(1)
     }
 
     fun key(path: String, bucketPx: Int): String = "$path@$bucketPx"
 
-    fun get(path: String, bucketPx: Int): ImageBitmap? = cache.get(key(path, bucketPx))
+    fun get(path: String, bucketPx: Int): ImageBitmap? = synchronized(lock) {
+        cache[key(path, bucketPx)]
+    }
 
-    fun put(path: String, bucketPx: Int, image: ImageBitmap) {
-        cache.put(key(path, bucketPx), image)
+    fun put(path: String, bucketPx: Int, image: ImageBitmap) = synchronized(lock) {
+        val k = key(path, bucketPx)
+        val prev = cache.put(k, image)
+        if (prev != null) {
+            currentSizeKb -= sizeKbOf(prev)
+        }
+        currentSizeKb += sizeKbOf(image)
+        val it = cache.entries.iterator()
+        while (currentSizeKb > MAX_CACHE_KB && it.hasNext()) {
+            val eldest = it.next()
+            currentSizeKb -= sizeKbOf(eldest.value)
+            it.remove()
+        }
+        if (currentSizeKb < 0) currentSizeKb = 0
+    }
+
+    fun evict(path: String) = synchronized(lock) {
+        for (bucket in SIZE_BUCKETS) {
+            val removed = cache.remove(key(path, bucket))
+            if (removed != null) {
+                currentSizeKb = (currentSizeKb - sizeKbOf(removed)).coerceAtLeast(0)
+            }
+        }
+    }
+
+    internal fun clear() = synchronized(lock) {
+        cache.clear()
+        currentSizeKb = 0
     }
 }
 
@@ -129,17 +166,18 @@ internal fun rememberItemImageBitmap(
 
 @Composable
 internal fun rememberUriPreviewBitmap(
-    uri: Uri?,
+    uriString: String?,
     maxEdgePx: Int,
 ): ImageBitmap? {
     val context = LocalContext.current
-    val state by produceState<ImageBitmap?>(initialValue = null, key1 = uri, key2 = maxEdgePx) {
+    val state by produceState<ImageBitmap?>(initialValue = null, key1 = uriString, key2 = maxEdgePx) {
         value = null
-        if (uri == null) {
+        if (uriString.isNullOrBlank()) {
             return@produceState
         }
         value = withContext(Dispatchers.IO) {
-            ItemImageStore.decodeSampledBitmapFromUri(context, uri, maxEdgePx)?.asImageBitmap()
+            val parsed = runCatching { Uri.parse(uriString) }.getOrNull() ?: return@withContext null
+            ItemImageStore.decodeSampledBitmapFromUri(context, parsed, maxEdgePx)?.asImageBitmap()
         }
     }
     return state
@@ -199,8 +237,8 @@ internal fun ItemImageEditorRow(
         imagePath = if (pendingChange is PendingImageChange.Keep) currentImagePath else null,
         maxEdgePx = previewPx,
     )
-    val replacementUri = (pendingChange as? PendingImageChange.Replace)?.uri
-    val replacementBitmap = rememberUriPreviewBitmap(uri = replacementUri, maxEdgePx = previewPx)
+    val replacementUriString = (pendingChange as? PendingImageChange.Replace)?.uri?.toString()
+    val replacementBitmap = rememberUriPreviewBitmap(uriString = replacementUriString, maxEdgePx = previewPx)
     val previewBitmap = when (pendingChange) {
         PendingImageChange.Keep -> existingBitmap
         PendingImageChange.Remove -> null
@@ -362,6 +400,7 @@ internal fun ItemMediaNoteCard(
     }
 }
 
+@Immutable
 internal class ItemImagePicker(
     val pickGallery: () -> Unit,
     val takePhoto: () -> Unit,

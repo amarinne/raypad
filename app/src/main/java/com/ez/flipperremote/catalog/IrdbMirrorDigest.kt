@@ -1,11 +1,15 @@
 package com.ez.flipperremote.catalog
 
+import java.util.concurrent.ConcurrentHashMap
+
 /**
  * Zero-allocation 128-bit commutative multiset digest for exact-mirror deduplication.
  *
- * Pre-hashes the entry's buttons once per entry into a ThreadLocal scratch buffer and computes
- * both 64-bit lanes in a single pass with zero boxing, so swapped button mappings never collapse
- * while reordered identical remotes produce bit-identical digests.
+ * Uses lock-free idempotent publication (with `@Volatile` digest lanes and state), caches
+ * category hash prefixes per unique category, supports parse-time precomputed digests for
+ * entries carrying `exactSignalHash`, and computes both 64-bit lanes in pure local `Long`
+ * registers with zero boxing so swapped button mappings never collapse while reordered
+ * identical remotes produce bit-identical digests.
  */
 internal object IrdbMirrorDigest {
     private const val MAX_INDEXED_BUTTONS_V3 = 24
@@ -18,6 +22,15 @@ internal object IrdbMirrorDigest {
         '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
     )
 
+    private class CatHash(
+        val exactLo: Long,
+        val exactHi: Long,
+        val fullLo: Long,
+        val fullHi: Long,
+    )
+
+    private val catHashCache = ConcurrentHashMap<String, CatHash>(64)
+
     private class MirrorScratch {
         val btnLo = LongArray(MAX_INDEXED_BUTTONS_V3)
         val btnHi = LongArray(MAX_INDEXED_BUTTONS_V3)
@@ -26,6 +39,62 @@ internal object IrdbMirrorDigest {
     }
 
     private val threadScratch = ThreadLocal.withInitial { MirrorScratch() }
+
+    private fun categoryHash(catLower: String): CatHash {
+        catHashCache[catLower]?.let { return it }
+        val len = catLower.length.toLong()
+        var eLo = (HASH_SEED_LO xor 0x683a_0001L) xor len
+        var eHi = (HASH_SEED_HI xor 0x683a_0002L) xor (len shl 17)
+        var fLo = HASH_SEED_LO xor len
+        var fHi = HASH_SEED_HI xor (len shl 17)
+        for (i in catLower.indices) {
+            val c = catLower[i].code.toLong()
+            eLo = (eLo xor c) * 0x100000001B3L
+            eHi = (eHi * 0x517CC1B727220A95L) xor c
+            fLo = (fLo xor c) * 0x100000001B3L
+            fHi = (fHi * 0x517CC1B727220A95L) xor c
+        }
+        val created = CatHash(
+            exactLo = mix64(mix64(eLo) xor 0x7CL),
+            exactHi = mix64(mix64(eHi) xor 0x7CL),
+            fullLo = mix64(fLo),
+            fullHi = mix64(fHi),
+        )
+        if (catHashCache.size < 512) {
+            catHashCache.putIfAbsent(catLower, created)
+        }
+        return created
+    }
+
+    internal fun categoryExactSeedLo(catLower: String): Long = categoryHash(catLower).exactLo
+
+    internal fun categoryExactSeedHi(catLower: String): Long = categoryHash(catLower).exactHi
+
+    internal fun initPrecomputedDigest(
+        entry: IrdbRemoteEntry,
+        catExactSeedLo: Long,
+        catExactSeedHi: Long,
+        exactHash: String,
+    ) {
+        val pLen = exactHash.length
+        var hLo = catExactSeedLo xor pLen.toLong()
+        var hHi = catExactSeedHi xor (pLen.toLong() shl 17)
+        for (i in 0 until pLen) {
+            val c = exactHash[i].code.toLong()
+            hLo = (hLo xor c) * 0x100000001B3L
+            hHi = (hHi * 0x517CC1B727220A95L) xor c
+        }
+        entry.initMirrorDigest(mix64(mix64(hLo)), mix64(mix64(hHi)))
+    }
+
+    internal fun isComputedDigestEligible(entry: IrdbRemoteEntry): Boolean {
+        if (entry.isStatefulAcPreset) return false
+        val totalButtons = entry.totalButtonCount
+        return totalButtons in 1..MAX_INDEXED_BUTTONS_V3 &&
+            entry.buttons.size == totalButtons &&
+            (entry.commandGroups.isNotEmpty() || entry.hasRawSignatures) &&
+            entry.rawSigTokens.size < MAX_RAW_SIGNATURES_V3
+    }
 
     fun exactMirrorKey(entry: IrdbRemoteEntry): String? {
         if (entry.isStatefulAcPreset) return null
@@ -40,28 +109,18 @@ internal object IrdbMirrorDigest {
     fun ensureMirrorDigest(entry: IrdbRemoteEntry): Boolean {
         val state = entry.mirrorDigestState
         if (state != 0.toByte()) return state == 2.toByte()
-        synchronized(entry) {
-            val rechecked = entry.mirrorDigestState
-            if (rechecked != 0.toByte()) return rechecked == 2.toByte()
-            return computeAndStoreDigestLocked(entry)
-        }
+        return computeAndStoreDigest(entry)
     }
 
-    private fun computeAndStoreDigestLocked(entry: IrdbRemoteEntry): Boolean {
+    private fun computeAndStoreDigest(entry: IrdbRemoteEntry): Boolean {
         if (entry.isStatefulAcPreset) {
             entry.mirrorDigestState = 1
             return false
         }
         val precomputed = entry.exactSignalHash
         if (!precomputed.isNullOrEmpty()) {
-            val s = threadScratch.get()!!
-            hashSliceDual(HASH_SEED_LO xor 0x683a_0001L, HASH_SEED_HI xor 0x683a_0002L, entry.categoryLower, 0, entry.categoryLower.length, s)
-            val hLo = mix64(s.outLo xor 0x7CL)
-            val hHi = mix64(s.outHi xor 0x7CL)
-            hashSliceDual(hLo, hHi, precomputed, 0, precomputed.length, s)
-            entry.mirrorDigestLo = mix64(s.outLo)
-            entry.mirrorDigestHi = mix64(s.outHi)
-            entry.mirrorDigestState = 2
+            val ch = categoryHash(entry.categoryLower)
+            initPrecomputedDigest(entry, ch.exactLo, ch.exactHi, precomputed)
             return true
         }
         val buttons = entry.buttons
@@ -79,10 +138,9 @@ internal object IrdbMirrorDigest {
         val btnLo = s.btnLo
         val btnHi = s.btnHi
 
-        val catLower = entry.categoryLower
-        hashSliceDual(HASH_SEED_LO, HASH_SEED_HI, catLower, 0, catLower.length, s)
-        var accLo = mix64(s.outLo xor totalButtons.toLong())
-        var accHi = mix64(s.outHi xor (totalButtons.toLong() * 0x9E3779B97F4A7C15UL.toLong()))
+        val ch = categoryHash(entry.categoryLower)
+        var accLo = mix64(ch.fullLo xor totalButtons.toLong())
+        var accHi = mix64(ch.fullHi xor (totalButtons.toLong() * 0x9E3779B97F4A7C15UL.toLong()))
 
         var btnSumLo = 0L
         var btnSumHi = 0L
@@ -118,9 +176,7 @@ internal object IrdbMirrorDigest {
             accHi = mix64(accHi)
         }
 
-        entry.mirrorDigestLo = accLo
-        entry.mirrorDigestHi = accHi
-        entry.mirrorDigestState = 2
+        entry.initMirrorDigest(accLo, accHi)
         return true
     }
 
@@ -137,9 +193,17 @@ internal object IrdbMirrorDigest {
         for (gIdx in groups.indices) {
             val g = groups[gIdx]
             val pa = g.protocolAddress
-            hashSliceDual(0x243F6A8885A308D3L, 0x13198A2E03707344L, pa, 0, pa.length, s)
-            val paLo = s.outLo
-            val paHi = s.outHi
+            val paLen = pa.length.toLong()
+            var paLo = 0x243F6A8885A308D3L xor paLen
+            var paHi = 0x13198A2E03707344L xor (paLen shl 17)
+            for (i in pa.indices) {
+                val c = pa[i].code.toLong()
+                paLo = (paLo xor c) * 0x100000001B3L
+                paHi = (paHi * 0x517CC1B727220A95L) xor c
+            }
+            paLo = mix64(paLo)
+            paHi = mix64(paHi)
+
             var cmdSumLo = 0L
             var cmdSumHi = 0L
             var cmdCount = 0
@@ -161,9 +225,17 @@ internal object IrdbMirrorDigest {
                             }
                         }
                         val cmdEnd = if (at > start) at else comma
-                        hashSliceDual(paLo, paHi, csv, start, cmdEnd, s)
-                        val cLo = s.outLo
-                        val cHi = s.outHi
+                        val cLen = (cmdEnd - start).toLong()
+                        var cLo = paLo xor cLen
+                        var cHi = paHi xor (cLen shl 17)
+                        for (i in start until cmdEnd) {
+                            val ch = csv[i].code.toLong()
+                            cLo = (cLo xor ch) * 0x100000001B3L
+                            cHi = (cHi * 0x517CC1B727220A95L) xor ch
+                        }
+                        cLo = mix64(cLo)
+                        cHi = mix64(cHi)
+
                         var mapLo = 0L
                         var mapHi = 0L
                         var mappedCnt = 0
@@ -201,9 +273,16 @@ internal object IrdbMirrorDigest {
             } else {
                 val cmdBtns = g.commandButtons
                 for (cmd in g.commands) {
-                    hashSliceDual(paLo, paHi, cmd, 0, cmd.length, s)
-                    val cLo = s.outLo
-                    val cHi = s.outHi
+                    val cLen = cmd.length.toLong()
+                    var cLo = paLo xor cLen
+                    var cHi = paHi xor (cLen shl 17)
+                    for (i in cmd.indices) {
+                        val ch = cmd[i].code.toLong()
+                        cLo = (cLo xor ch) * 0x100000001B3L
+                        cHi = (cHi * 0x517CC1B727220A95L) xor ch
+                    }
+                    cLo = mix64(cLo)
+                    cHi = mix64(cHi)
                     val mapped = cmdBtns[cmd]
                     var mapLo = 0L
                     var mapHi = 0L
@@ -243,9 +322,17 @@ internal object IrdbMirrorDigest {
             val tok = rawTokens[rIdx]
             val at = tok.indexOf('@')
             val sigEnd = if (at > 0) at else tok.length
-            hashSliceDual(0xA4093822299F31D0UL.toLong(), 0x082EFA98EC4E6C89L, tok, 0, sigEnd, s)
-            val rLo = s.outLo
-            val rHi = s.outHi
+            val sLen = sigEnd.toLong()
+            var rLo = 0xA4093822299F31D0UL.toLong() xor sLen
+            var rHi = 0x082EFA98EC4E6C89L xor (sLen shl 17)
+            for (i in 0 until sigEnd) {
+                val c = tok[i].code.toLong()
+                rLo = (rLo xor c) * 0x100000001B3L
+                rHi = (rHi * 0x517CC1B727220A95L) xor c
+            }
+            rLo = mix64(rLo)
+            rHi = mix64(rHi)
+
             var mapLo = 0L
             var mapHi = 0L
             var mappedCnt = 0
@@ -303,26 +390,6 @@ internal object IrdbMirrorDigest {
         z = (z xor (z ushr 30)) * -0x40A7B892E31B1A47L
         z = (z xor (z ushr 27)) * -0x6B2FB644ECFEEDFEL
         return z xor (z ushr 31)
-    }
-
-    private fun hashSliceDual(
-        seedLo: Long,
-        seedHi: Long,
-        str: String,
-        start: Int,
-        end: Int,
-        out: MirrorScratch,
-    ) {
-        val len = (end - start).toLong()
-        var hLo = seedLo xor len
-        var hHi = seedHi xor (len shl 17)
-        for (i in start until end) {
-            val c = str[i].code.toLong()
-            hLo = (hLo xor c) * 0x100000001B3L
-            hHi = (hHi * 0x517CC1B727220A95L) xor c
-        }
-        out.outLo = mix64(hLo)
-        out.outHi = mix64(hHi)
     }
 
     private fun hashNormalizedKeyDual(raw: String, out: MirrorScratch) {

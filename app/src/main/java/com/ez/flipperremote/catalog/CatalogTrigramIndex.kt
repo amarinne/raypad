@@ -6,8 +6,8 @@ import java.util.Locale
  * Compact CSR 3-gram + direct-mapped 2-gram inverted index over catalog entries.
  *
  * Uses flat primitive `ShortArray` posting lists (when `entries.size <= 32767`) so total
- * memory stays ~4.8 MB and multi-token/alias free-text queries inspect ~50–250 candidates
- * instead of all 12,737 entries with 100% mathematical substring parity.
+ * memory stays ~4.8 MB. Single-token queries return a zero-copy `ShortArray` slice directly
+ * without allocating or copying candidate arrays on the hot path.
  */
 internal class CatalogTrigramIndex private constructor(
     private val entryCount: Int,
@@ -21,12 +21,85 @@ internal class CatalogTrigramIndex private constructor(
     private val g2Lengths: IntArray,
     private val g2Postings: ShortArray,
 ) {
-    private class Slice(val postings: ShortArray, val offset: Int, val length: Int)
+    internal class ShortSliceResult {
+        var postings: ShortArray? = null
+        var offset: Int = 0
+        var length: Int = 0
+    }
+
+    private class Slice(
+        val postings: ShortArray,
+        val offset: Int,
+        val length: Int,
+    )
 
     private class TokenConstraint(
         val slices: Array<Slice>,
         val totalLen: Int,
     )
+
+    /**
+     * Zero-copy candidate slice lookup for a single non-aliased token with no preFilter.
+     *
+     * Returns:
+     * - `-1` if [tok] is aliased or unindexed (len < 2, non-ASCII, or contains '\n')
+     * - `0` if [tok] is guaranteed to match 0 entries
+     * - `> 0` candidate count with [outSlice] populated to point directly into `g2Postings` / `g3Postings`.
+     */
+    fun findSingleTokenSlice(
+        tok: String,
+        aliasLookup: (String) -> List<String>?,
+        outSlice: ShortSliceResult,
+    ): Int {
+        if (aliasLookup(tok) != null) return -1
+        val len = tok.length
+        if (len < 2) return -1
+        for (i in 0 until len) {
+            val c = tok[i].code
+            if (c < 1 || c >= 128 || c == '\n'.code) return -1
+        }
+        if (len == 2) {
+            val k2 = (tok[0].code shl 7) or tok[1].code
+            val pLen = g2Lengths[k2]
+            if (pLen == 0) return 0
+            outSlice.postings = g2Postings
+            outSlice.offset = g2Offsets[k2]
+            outSlice.length = pLen
+            return pLen
+        }
+        var bestOff = 0
+        var bestLen = Int.MAX_VALUE
+        val keys = g3Keys
+        val shift = g3Shift
+        val mask = g3Mask
+        for (i in 0..len - 3) {
+            val k3 = (tok[i].code shl 16) or (tok[i + 1].code shl 8) or tok[i + 2].code
+            var slot = (k3 * FIB_MULT) ushr shift
+            var foundLen = 0
+            var foundOff = 0
+            while (true) {
+                val existing = keys[slot]
+                if (existing == 0) break
+                if (existing == k3) {
+                    foundLen = g3Lengths[slot]
+                    foundOff = g3Offsets[slot]
+                    break
+                }
+                slot = (slot + 1) and mask
+            }
+            if (foundLen == 0) return 0
+            if (foundLen < bestLen) {
+                bestLen = foundLen
+                bestOff = foundOff
+                if (bestLen <= 8) break
+            }
+        }
+        if (bestLen == Int.MAX_VALUE) return 0
+        outSlice.postings = g3Postings
+        outSlice.offset = bestOff
+        outSlice.length = bestLen
+        return bestLen
+    }
 
     fun findCandidates(
         tokens: List<String>,
@@ -34,6 +107,12 @@ internal class CatalogTrigramIndex private constructor(
         preFilter: IntArray? = null,
     ): IntArray? {
         if (tokens.isEmpty()) return preFilter
+        if (tokens.size == 1) {
+            val tok = tokens[0]
+            if (aliasLookup(tok) == null) {
+                return findSingleTokenCandidates(tok, preFilter)
+            }
+        }
         val constraints = ArrayList<TokenConstraint>(tokens.size)
         for (tIdx in tokens.indices) {
             val tok = tokens[tIdx]
@@ -87,8 +166,6 @@ internal class CatalogTrigramIndex private constructor(
         var current: IntArray
         var curLen: Int
         if (bestConstraintIdx < 0 && preFilter != null) {
-            // Driver is preFilter
-            if (constraints.isEmpty()) return preFilter
             current = preFilter.copyOf()
             curLen = current.size
         } else {
@@ -108,6 +185,76 @@ internal class CatalogTrigramIndex private constructor(
             if (curLen == 0) return CatalogLookupIndex.EMPTY_INTS
         }
 
+        return if (curLen == current.size) current else current.copyOf(curLen)
+    }
+
+    private fun findSingleTokenCandidates(tok: String, preFilter: IntArray?): IntArray? {
+        val len = tok.length
+        if (len < 2) return preFilter
+        for (i in 0 until len) {
+            val c = tok[i].code
+            if (c < 1 || c >= 128 || c == '\n'.code) return preFilter
+        }
+        val arr: ShortArray
+        val off1: Int
+        val len1: Int
+        if (len == 2) {
+            val k2 = (tok[0].code shl 7) or tok[1].code
+            len1 = g2Lengths[k2]
+            if (len1 == 0) return CatalogLookupIndex.EMPTY_INTS
+            off1 = g2Offsets[k2]
+            arr = g2Postings
+        } else {
+            var b1Off = 0
+            var b1Len = Int.MAX_VALUE
+            val keys = g3Keys
+            val shift = g3Shift
+            val mask = g3Mask
+            for (i in 0..len - 3) {
+                val k3 = (tok[i].code shl 16) or (tok[i + 1].code shl 8) or tok[i + 2].code
+                var slot = (k3 * FIB_MULT) ushr shift
+                var foundLen = 0
+                var foundOff = 0
+                while (true) {
+                    val existing = keys[slot]
+                    if (existing == 0) break
+                    if (existing == k3) {
+                        foundLen = g3Lengths[slot]
+                        foundOff = g3Offsets[slot]
+                        break
+                    }
+                    slot = (slot + 1) and mask
+                }
+                if (foundLen == 0) return CatalogLookupIndex.EMPTY_INTS
+                if (foundLen < b1Len) {
+                    b1Len = foundLen
+                    b1Off = foundOff
+                    if (b1Len <= 8) break
+                }
+            }
+            if (b1Len == Int.MAX_VALUE) return CatalogLookupIndex.EMPTY_INTS
+            arr = g3Postings
+            off1 = b1Off
+            len1 = b1Len
+        }
+
+        if (preFilter == null) {
+            val out = IntArray(len1)
+            for (i in 0 until len1) out[i] = arr[off1 + i].toInt()
+            return out
+        }
+
+        val current: IntArray
+        val curLen: Int
+        if (preFilter.size <= len1) {
+            current = preFilter.copyOf()
+            curLen = intersectWithSlice(current, current.size, arr, off1, off1 + len1)
+        } else {
+            current = IntArray(len1)
+            for (i in 0 until len1) current[i] = arr[off1 + i].toInt()
+            curLen = intersectWithIntArray(current, len1, preFilter)
+        }
+        if (curLen == 0) return CatalogLookupIndex.EMPTY_INTS
         return if (curLen == current.size) current else current.copyOf(curLen)
     }
 
@@ -157,7 +304,8 @@ internal class CatalogTrigramIndex private constructor(
                 if (bestLen <= 8) break
             }
         }
-        return if (bestLen == Int.MAX_VALUE) EMPTY_SLICE else Slice(g3Postings, bestOff, bestLen)
+        if (bestLen == Int.MAX_VALUE) return EMPTY_SLICE
+        return Slice(g3Postings, bestOff, bestLen)
     }
 
     private fun materializeConstraint(c: TokenConstraint): IntArray {
@@ -170,6 +318,32 @@ internal class CatalogTrigramIndex private constructor(
             val out = IntArray(len)
             for (i in 0 until len) out[i] = arr[off + i].toInt()
             return out
+        }
+        if (slices.size == 2) {
+            val s0 = slices[0]
+            val s1 = slices[1]
+            val a0 = s0.postings
+            val a1 = s1.postings
+            var p0 = s0.offset
+            val e0 = p0 + s0.length
+            var p1 = s1.offset
+            val e1 = p1 + s1.length
+            val out = IntArray(s0.length + s1.length)
+            var outLen = 0
+            while (p0 < e0 && p1 < e1) {
+                val v0 = a0[p0].toInt()
+                val v1 = a1[p1].toInt()
+                if (v0 < v1) {
+                    out[outLen++] = v0; p0++
+                } else if (v1 < v0) {
+                    out[outLen++] = v1; p1++
+                } else {
+                    out[outLen++] = v0; p0++; p1++
+                }
+            }
+            while (p0 < e0) out[outLen++] = a0[p0++].toInt()
+            while (p1 < e1) out[outLen++] = a1[p1++].toInt()
+            return if (outLen == out.size) out else out.copyOf(outLen)
         }
         // Merge k sorted ShortArray slices into a deduplicated sorted IntArray
         val k = slices.size
@@ -216,7 +390,7 @@ internal class CatalogTrigramIndex private constructor(
             var matched = false
             for (s in 0 until k) {
                 val end = ends[s]
-                var lo = lows[s]
+                val lo = lows[s]
                 if (lo >= end) continue
                 val arr = slices[s].postings
                 val pos = gallopLowerBoundShort(arr, lo, end, target)

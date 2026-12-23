@@ -31,6 +31,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
@@ -157,10 +160,7 @@ class LibraryRepository private constructor(
             }
         }
         parsedFileCache.keys.retainAll(seenIds)
-        _items.value = loaded.sortedWith(
-            compareByDescending<SavedItem> { it.isPinned }
-                .thenBy { it.title.lowercase(Locale.ROOT) }
-        )
+        _items.value = loaded.sortedWith(ITEM_COMPARATOR)
         _subGhzTemplates.value = SubGhzGroupEngine.allTemplates(meta.subGhzTemplates)
         _subGhzShells.value = deduplicateShells(meta.subGhzShells).map { sh ->
             val resolvedPath = ItemImageStore.resolveExistingFile(imagesDir, sh.imageFileName)?.absolutePath
@@ -341,14 +341,19 @@ class LibraryRepository private constructor(
         val cleaned = name?.trim()?.ifEmpty { null }
         metaMutex.withLock {
             updateMetaLocked(id) { it.copy(displayName = cleaned) }
-            reloadLocked()
+            patchOrReloadItemLocked(id, resort = true) { item ->
+                val resolvedTitle = cleaned ?: File(item.fileName).nameWithoutExtension
+                item.copy(title = resolvedTitle)
+            }
         }
     }
 
     suspend fun togglePin(id: String) = withContext(Dispatchers.IO) {
         metaMutex.withLock {
-            updateMetaLocked(id) { it.copy(pinned = !it.pinned) }
-            reloadLocked()
+            val updated = updateMetaLocked(id) { it.copy(pinned = !it.pinned) }
+            patchOrReloadItemLocked(id, resort = true) { item ->
+                item.copy(isPinned = updated.pinned)
+            }
         }
     }
 
@@ -356,14 +361,24 @@ class LibraryRepository private constructor(
         val cleaned = room?.trim()?.ifEmpty { null }
         metaMutex.withLock {
             updateMetaLocked(id) { it.copy(room = cleaned) }
-            reloadLocked()
+            patchOrReloadItemLocked(id, resort = false) { item ->
+                item.copy(room = cleaned)
+            }
         }
     }
 
     suspend fun setCategory(id: String, category: DeviceCategory?) = withContext(Dispatchers.IO) {
         metaMutex.withLock {
             updateMetaLocked(id) { it.copy(category = category) }
-            reloadLocked()
+            patchOrReloadItemLocked(id, resort = false) { item ->
+                val resolvedCategory = category
+                    ?: if (item.acFamily != null) {
+                        DeviceCategory.AC
+                    } else {
+                        DeviceCategory.infer(item.kind, File(item.fileName).nameWithoutExtension)
+                    }
+                item.copy(category = resolvedCategory)
+            }
         }
     }
 
@@ -371,7 +386,9 @@ class LibraryRepository private constructor(
         val cleaned = note?.trim()?.ifEmpty { null }
         metaMutex.withLock {
             updateMetaLocked(id) { it.copy(note = cleaned) }
-            reloadLocked()
+            patchOrReloadItemLocked(id, resort = false) { item ->
+                item.copy(note = cleaned)
+            }
         }
     }
 
@@ -977,8 +994,36 @@ class LibraryRepository private constructor(
         writeAtomically(metaFile, json.encodeToString(store))
     }
 
-    private fun updateMetaLocked(id: String, transform: (ItemMeta) -> ItemMeta) {
-        updateMetaBatchLocked(listOf(id), transform)
+    private fun patchOrReloadItemLocked(
+        id: String,
+        resort: Boolean,
+        transform: (SavedItem) -> SavedItem,
+    ) {
+        val current = _items.value
+        val idx = current.indexOfFirst { it.id == id }
+        if (idx < 0) {
+            reloadLocked()
+            return
+        }
+        val next = current.toMutableList()
+        next[idx] = transform(current[idx])
+        if (resort) {
+            next.sortWith(ITEM_COMPARATOR)
+        }
+        _items.value = next
+    }
+
+    private fun updateMetaLocked(id: String, transform: (ItemMeta) -> ItemMeta): ItemMeta {
+        val store = readMetaForWriteLocked()
+        val next = store.items.toMutableMap()
+        val updated = transform(next[id] ?: ItemMeta())
+        if (isMetaEmpty(updated)) {
+            next.remove(id)
+        } else {
+            next[id] = updated
+        }
+        writeMetaLocked(store.copy(items = next))
+        return updated
     }
 
     private fun isMetaEmpty(meta: ItemMeta): Boolean =
@@ -1312,6 +1357,23 @@ class LibraryRepository private constructor(
         }
     }
 
+    private fun moveAtomically(tmp: File, target: File) {
+        try {
+            Files.move(
+                tmp.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                tmp.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        }
+    }
+
     private fun copyFileAtomically(source: File, target: File) {
         target.parentFile?.mkdirs()
         val tmp = File(target.parentFile, "${target.name}.${tmpSeq.incrementAndGet()}.tmp")
@@ -1321,14 +1383,7 @@ class LibraryRepository private constructor(
                 out.flush()
                 runCatching { out.fd.sync() }
             }
-            if (!tmp.renameTo(target)) {
-                FileOutputStream(target).use { out ->
-                    tmp.inputStream().use { it.copyTo(out) }
-                    out.flush()
-                    runCatching { out.fd.sync() }
-                }
-                tmp.delete()
-            }
+            moveAtomically(tmp, target)
         } catch (t: Throwable) {
             runCatching { tmp.delete() }
             throw t
@@ -1360,14 +1415,7 @@ class LibraryRepository private constructor(
                 out.flush()
                 runCatching { out.fd.sync() }
             }
-            if (!tmp.renameTo(target)) {
-                FileOutputStream(target).use { out ->
-                    out.write(bytes)
-                    out.flush()
-                    runCatching { out.fd.sync() }
-                }
-                tmp.delete()
-            }
+            moveAtomically(tmp, target)
         } catch (t: Throwable) {
             runCatching { tmp.delete() }
             throw t
@@ -1380,6 +1428,9 @@ class LibraryRepository private constructor(
         private const val MAX_BACKUP_TOTAL_BYTES = 50L * 1024L * 1024L
         private const val MAX_META_BYTES = 8L * 1024L * 1024L
         private val tmpSeq = AtomicLong(0L)
+        private val ITEM_COMPARATOR: Comparator<SavedItem> =
+            compareByDescending<SavedItem> { it.isPinned }
+                .thenBy { it.title.lowercase(Locale.ROOT) }
 
         internal fun createForDirectory(rootDir: File): LibraryRepository =
             LibraryRepository(

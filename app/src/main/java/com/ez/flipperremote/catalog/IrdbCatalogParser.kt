@@ -1,26 +1,39 @@
 package com.ez.flipperremote.catalog
 
 import com.ez.flipperremote.model.DeviceCategory
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.util.Arrays
 import java.util.Collections
 
 /**
- * High-speed direct UTF-8 ByteArray parser for bundled `irdb-index.json`.
+ * Single-pass streaming & ByteArray UTF-8 parser for `irdb-index.json`.
  *
- * Uses zero-allocation byte-slice interning for categories, brands, and button labels,
- * pre-computes shared lowercase fields, avoids `ArrayList<Int>` boxing, and uses
- * `Collections.singletonList` for the 8,400+ single-group entries.
+ * Streams directly from an [InputStream] through a reusable 64 KB sliding buffer without
+ * materializing a 6.7 MB intermediate `ByteArray`, interns categories, brands, and button
+ * labels directly from byte slices, computes precomputed `mirrorDigestLo/Hi` at parse time
+ * when `"h"` (`exactSignalHash`) is present, and uses zero-copy exact-sized backing arrays.
  */
-internal class IrdbCatalogParser(private val data: ByteArray) {
+internal class IrdbCatalogParser private constructor(
+    private var data: ByteArray,
+    private var len: Int,
+    private val stream: InputStream?,
+) {
+    constructor(data: ByteArray, len: Int = data.size) : this(data, len, null)
+
+    constructor(input: InputStream) : this(ByteArray(STREAM_BUF_SIZE), 0, input)
+
     private var pos = 0
-    private val len = data.size
+    private var eof = (stream == null)
     private val strBuf = StringBuilder(128)
+    private val utf8Buf = ByteArray(4)
 
     private class InternedCategory(
         val name: String,
         val lower: String,
         val deviceCategory: DeviceCategory,
+        val exactSeedLo: Long = IrdbMirrorDigest.categoryExactSeedLo(lower),
+        val exactSeedHi: Long = IrdbMirrorDigest.categoryExactSeedHi(lower),
     )
 
     private class InternedBrand(
@@ -38,33 +51,106 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
     private val brandVals = arrayOfNulls<InternedBrand>(8192)
     private var brandCount = 0
 
-    private val btnHashes = IntArray(8192)
-    private val btnVals = arrayOfNulls<String>(8192)
+    private val btnHashes = IntArray(16384)
+    private val btnVals = arrayOfNulls<String>(16384)
     private var btnCount = 0
 
     private var buttonBuf = arrayOfNulls<String>(64)
+    private var strListBuf = arrayOfNulls<String>(16)
     private var rawGroupPaIdx = IntArray(8)
     private var rawGroupCsv = arrayOfNulls<String>(8)
+    private val fpsHolder = arrayOfNulls<List<String>>(1)
 
-    private fun skipWs(): Int {
-        val d = data
-        val n = len
-        var p = pos
-        if (p < n) {
-            val b0 = d[p].toInt()
-            if (b0 > 32 || b0 < 0) return b0 and 0xFF
+    private fun ensureAvailable(minBytes: Int): Boolean {
+        if (len - pos >= minBytes) return true
+        if (eof) return false
+        return refillTo(minBytes)
+    }
+
+    private fun refillTo(minBytes: Int): Boolean {
+        val s = stream ?: return false
+        val remaining = len - pos
+        if (pos > 0) {
+            if (remaining > 0) {
+                System.arraycopy(data, pos, data, 0, remaining)
+            }
+            pos = 0
+            len = remaining
         }
-        while (p < n) {
-            val b = d[p].toInt()
-            if (b == 32 || b == 10 || b == 13 || b == 9) {
-                p++
-            } else {
-                pos = p
-                return b and 0xFF
+        if (data.size < minBytes) {
+            var newCap = data.size
+            while (newCap < minBytes) newCap = newCap shl 1
+            data = data.copyOf(newCap)
+        }
+        while (len < minBytes) {
+            val n = s.read(data, len, data.size - len)
+            if (n < 0) {
+                eof = true
+                break
+            }
+            len += n
+        }
+        return len >= minBytes
+    }
+
+    /**
+     * Compacts `data[start..len)` to `data[0..kept)` and reads at least 1 more byte from [stream].
+     * Returns the new scan index `kept`, or `-1` on EOF.
+     */
+    private fun refillPreserving(start: Int): Int {
+        val s = stream ?: return -1
+        if (eof) return -1
+        val kept = len - start
+        if (start > 0) {
+            if (kept > 0) {
+                System.arraycopy(data, start, data, 0, kept)
+            }
+            len = kept
+        }
+        if (len == data.size) {
+            data = data.copyOf(data.size shl 1)
+        }
+        while (true) {
+            val n = s.read(data, len, data.size - len)
+            if (n < 0) {
+                eof = true
+                return -1
+            }
+            if (n > 0) {
+                len += n
+                return kept
             }
         }
-        pos = p
-        return -1
+    }
+
+    private fun nextByteOrThrow(): Int {
+        if (pos >= len && !ensureAvailable(1)) {
+            throw IllegalArgumentException("Unexpected end of JSON stream")
+        }
+        return data[pos++].toInt() and 0xFF
+    }
+
+    private fun skipWs(): Int {
+        while (true) {
+            val d = data
+            val n = len
+            var p = pos
+            if (p < n) {
+                val b0 = d[p].toInt()
+                if (b0 > 32 || b0 < 0) return b0 and 0xFF
+            }
+            while (p < n) {
+                val b = d[p].toInt()
+                if (b == 32 || b == 10 || b == 13 || b == 9) {
+                    p++
+                } else {
+                    pos = p
+                    return b and 0xFF
+                }
+            }
+            pos = p
+            if (!ensureAvailable(1)) return -1
+        }
     }
 
     private fun expect(ch: Char) {
@@ -78,8 +164,31 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
         pos++
     }
 
+    private fun readShortEntryKeyAndColon(): Int {
+        val p0 = pos
+        val d0 = data
+        if (p0 + 4 < len && d0[p0].toInt() == '"'.code) {
+            val b0 = d0[p0 + 1].toInt() and 0xFF
+            val b1 = d0[p0 + 2].toInt() and 0xFF
+            if (b0 != '\\'.code && b1 == '"'.code && d0[p0 + 3].toInt() == ':'.code) {
+                pos = p0 + 4
+                return b0
+            }
+            if (b0 != '\\'.code && b1 != '\\'.code && d0[p0 + 3].toInt() == '"'.code && d0[p0 + 4].toInt() == ':'.code) {
+                pos = p0 + 5
+                return (b0 shl 8) or b1
+            }
+        }
+        val keyCode = readShortEntryKey()
+        expect(':')
+        return keyCode
+    }
+
     private fun readShortEntryKey(): Int {
         expect('"')
+        if (len - pos < 3 && !eof) {
+            ensureAvailable(3)
+        }
         val d = data
         val p = pos
         if (p + 1 < len) {
@@ -94,133 +203,137 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
                 return (b0 shl 8) or b1
             }
         }
-        var q = p
-        while (q < len) {
-            val b = d[q++].toInt()
-            if (b == '"'.code) {
-                pos = q
-                return -1
-            }
-            if (b == '\\'.code) q++
-        }
-        pos = len
+        skipStringBody()
         return -1
     }
 
-    private fun sliceEqualsAscii(s: String, start: Int, count: Int): Boolean {
+    private fun sliceEqualsAscii(d: ByteArray, s: String, start: Int, count: Int): Boolean {
         if (s.length != count) return false
-        val d = data
         for (i in 0 until count) {
-            if (s[i].code != (d[start + i].toInt() and 0xFF)) return false
+            if (s[i].code != d[start + i].toInt()) return false
         }
         return true
     }
 
     private fun readInternedCategory(): InternedCategory {
         expect('"')
-        val d = data
-        val n = len
-        val start = pos
+        var d = data
+        var n = len
+        var start = pos
         var p = start
         var h = 0x811C9DC5.toInt()
-        while (p < n) {
-            val b = d[p].toInt()
-            if (b == '"'.code) {
-                pos = p + 1
-                val count = p - start
-                val hash = if (h == 0) 1 else h
-                var slot = hash and 255
-                var probes = 0
-                while (probes < 256) {
-                    val sh = catHashes[slot]
-                    if (sh == 0) {
-                        val name = if (count == 0) "" else String(d, start, count, StandardCharsets.ISO_8859_1)
-                        val entry = InternedCategory(
-                            name = name,
-                            lower = IrdbRemoteEntry.asciiLowercase(name),
-                            deviceCategory = DeviceCategory.fromCatalogCategory(name),
-                        )
-                        if (catCount < 200) {
-                            catHashes[slot] = hash
-                            catVals[slot] = entry
-                            catCount++
+        while (true) {
+            while (p < n) {
+                val b = d[p].toInt()
+                if (b == '"'.code) {
+                    pos = p + 1
+                    val count = p - start
+                    val hash = if (h == 0) 1 else h
+                    var slot = hash and 255
+                    var probes = 0
+                    while (probes < 256) {
+                        val sh = catHashes[slot]
+                        if (sh == 0) {
+                            val name = if (count == 0) "" else String(d, start, count, StandardCharsets.ISO_8859_1)
+                            val entry = InternedCategory(
+                                name = name,
+                                lower = IrdbRemoteEntry.asciiLowercase(name),
+                                deviceCategory = DeviceCategory.fromCatalogCategory(name),
+                            )
+                            if (catCount < 200) {
+                                catHashes[slot] = hash
+                                catVals[slot] = entry
+                                catCount++
+                            }
+                            return entry
                         }
-                        return entry
+                        if (sh == hash) {
+                            val existing = catVals[slot]!!
+                            if (sliceEqualsAscii(d, existing.name, start, count)) return existing
+                        }
+                        slot = (slot + 1) and 255
+                        probes++
                     }
-                    if (sh == hash) {
-                        val existing = catVals[slot]!!
-                        if (sliceEqualsAscii(existing.name, start, count)) return existing
-                    }
-                    slot = (slot + 1) and 255
-                    probes++
+                    val fallbackName = if (count == 0) "" else String(d, start, count, StandardCharsets.ISO_8859_1)
+                    return InternedCategory(
+                        name = fallbackName,
+                        lower = IrdbRemoteEntry.asciiLowercase(fallbackName),
+                        deviceCategory = DeviceCategory.fromCatalogCategory(fallbackName),
+                    )
                 }
-                val fallbackName = if (count == 0) "" else String(d, start, count, StandardCharsets.ISO_8859_1)
-                return InternedCategory(
-                    name = fallbackName,
-                    lower = IrdbRemoteEntry.asciiLowercase(fallbackName),
-                    deviceCategory = DeviceCategory.fromCatalogCategory(fallbackName),
-                )
+                if (b == '\\'.code || b < 0) {
+                    val name = if (b == '\\'.code) readEscapedString(start, p) else readNonAsciiRemainder(start, p)
+                    return InternedCategory(
+                        name = name,
+                        lower = IrdbRemoteEntry.asciiLowercase(name),
+                        deviceCategory = DeviceCategory.fromCatalogCategory(name),
+                    )
+                }
+                h = (h xor b) * 0x01000193
+                p++
             }
-            if (b == '\\'.code || b < 0) {
-                val name = if (b == '\\'.code) readEscapedString(start, p) else readNonAsciiRemainder(start, p)
-                return InternedCategory(
-                    name = name,
-                    lower = IrdbRemoteEntry.asciiLowercase(name),
-                    deviceCategory = DeviceCategory.fromCatalogCategory(name),
-                )
-            }
-            h = (h xor b) * 0x01000193
-            p++
+            val nextP = refillPreserving(start)
+            if (nextP < 0) throw IllegalArgumentException("Unterminated JSON string at $start")
+            d = data
+            n = len
+            start = 0
+            p = nextP
         }
-        throw IllegalArgumentException("Unterminated JSON string at $start")
     }
 
     private fun readInternedBrand(): InternedBrand {
         expect('"')
-        val d = data
-        val n = len
-        val start = pos
+        var d = data
+        var n = len
+        var start = pos
         var p = start
         var h = 0x811C9DC5.toInt()
-        while (p < n) {
-            val b = d[p].toInt()
-            if (b == '"'.code) {
-                pos = p + 1
-                val count = p - start
-                val hash = if (h == 0) 1 else h
-                var slot = hash and 8191
-                var probes = 0
-                while (probes < 16) {
-                    val sh = brandHashes[slot]
-                    if (sh == 0) {
-                        val raw = if (count == 0) "" else String(d, start, count, StandardCharsets.ISO_8859_1)
-                        val created = buildInternedBrand(raw)
-                        if (brandCount < 6000) {
-                            brandHashes[slot] = hash
-                            brandRawKeys[slot] = raw
-                            brandVals[slot] = created
-                            brandCount++
+        while (true) {
+            while (p < n) {
+                val b = d[p].toInt()
+                if (b == '"'.code) {
+                    pos = p + 1
+                    val count = p - start
+                    val hash = if (h == 0) 1 else h
+                    var slot = hash and 8191
+                    var probes = 0
+                    while (probes < 16) {
+                        val sh = brandHashes[slot]
+                        if (sh == 0) {
+                            val raw = if (count == 0) "" else String(d, start, count, StandardCharsets.ISO_8859_1)
+                            val created = buildInternedBrand(raw)
+                            if (brandCount < 6000) {
+                                brandHashes[slot] = hash
+                                brandRawKeys[slot] = raw
+                                brandVals[slot] = created
+                                brandCount++
+                            }
+                            return created
                         }
-                        return created
+                        if (sh == hash) {
+                            val key = brandRawKeys[slot]!!
+                            if (sliceEqualsAscii(d, key, start, count)) return brandVals[slot]!!
+                        }
+                        slot = (slot + 1) and 8191
+                        probes++
                     }
-                    if (sh == hash) {
-                        val key = brandRawKeys[slot]!!
-                        if (sliceEqualsAscii(key, start, count)) return brandVals[slot]!!
-                    }
-                    slot = (slot + 1) and 8191
-                    probes++
+                    val raw = if (count == 0) "" else String(d, start, count, StandardCharsets.ISO_8859_1)
+                    return buildInternedBrand(raw)
                 }
-                val raw = if (count == 0) "" else String(d, start, count, StandardCharsets.ISO_8859_1)
-                return buildInternedBrand(raw)
+                if (b == '\\'.code || b < 0) {
+                    val raw = if (b == '\\'.code) readEscapedString(start, p) else readNonAsciiRemainder(start, p)
+                    return buildInternedBrand(raw)
+                }
+                h = (h xor b) * 0x01000193
+                p++
             }
-            if (b == '\\'.code || b < 0) {
-                val raw = if (b == '\\'.code) readEscapedString(start, p) else readNonAsciiRemainder(start, p)
-                return buildInternedBrand(raw)
-            }
-            h = (h xor b) * 0x01000193
-            p++
+            val nextP = refillPreserving(start)
+            if (nextP < 0) throw IllegalArgumentException("Unterminated JSON string at $start")
+            d = data
+            n = len
+            start = 0
+            p = nextP
         }
-        throw IllegalArgumentException("Unterminated JSON string at $start")
     }
 
     private fun buildInternedBrand(raw: String): InternedBrand {
@@ -236,47 +349,54 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
 
     private fun readInternedButton(): String {
         expect('"')
-        val d = data
-        val n = len
-        val start = pos
+        var d = data
+        var n = len
+        var start = pos
         var p = start
         var h = 0x811C9DC5.toInt()
-        while (p < n) {
-            val b = d[p].toInt()
-            if (b == '"'.code) {
-                pos = p + 1
-                val count = p - start
-                if (count == 0) return ""
-                val hash = if (h == 0) 1 else h
-                var slot = hash and 8191
-                var probes = 0
-                while (probes < 8) {
-                    val sh = btnHashes[slot]
-                    if (sh == 0) {
-                        val created = String(d, start, count, StandardCharsets.ISO_8859_1)
-                        if (btnCount < 5500) {
-                            btnHashes[slot] = hash
-                            btnVals[slot] = created
-                            btnCount++
+        while (true) {
+            while (p < n) {
+                val b = d[p].toInt()
+                if (b == '"'.code) {
+                    pos = p + 1
+                    val count = p - start
+                    if (count == 0) return ""
+                    val hash = if (h == 0) 1 else h
+                    var slot = hash and 16383
+                    var probes = 0
+                    while (probes < 8) {
+                        val sh = btnHashes[slot]
+                        if (sh == 0) {
+                            val created = String(d, start, count, StandardCharsets.ISO_8859_1)
+                            if (btnCount < 11_500) {
+                                btnHashes[slot] = hash
+                                btnVals[slot] = created
+                                btnCount++
+                            }
+                            return created
                         }
-                        return created
+                        if (sh == hash) {
+                            val existing = btnVals[slot]!!
+                            if (sliceEqualsAscii(d, existing, start, count)) return existing
+                        }
+                        slot = (slot + 1) and 16383
+                        probes++
                     }
-                    if (sh == hash) {
-                        val existing = btnVals[slot]!!
-                        if (sliceEqualsAscii(existing, start, count)) return existing
-                    }
-                    slot = (slot + 1) and 8191
-                    probes++
+                    return String(d, start, count, StandardCharsets.ISO_8859_1)
                 }
-                return String(d, start, count, StandardCharsets.ISO_8859_1)
+                if (b == '\\'.code || b < 0) {
+                    return if (b == '\\'.code) readEscapedString(start, p) else readNonAsciiRemainder(start, p)
+                }
+                h = (h xor b) * 0x01000193
+                p++
             }
-            if (b == '\\'.code || b < 0) {
-                return if (b == '\\'.code) readEscapedString(start, p) else readNonAsciiRemainder(start, p)
-            }
-            h = (h xor b) * 0x01000193
-            p++
+            val nextP = refillPreserving(start)
+            if (nextP < 0) throw IllegalArgumentException("Unterminated JSON string at $start")
+            d = data
+            n = len
+            start = 0
+            p = nextP
         }
-        throw IllegalArgumentException("Unterminated JSON string at $start")
     }
 
     private fun readInternedButtonList(): List<String> {
@@ -308,66 +428,78 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
             }
         }
         if (count == 1) return Collections.singletonList(buf[0]!!)
-        val exact = Array(count) { buf[it]!! }
-        return Arrays.asList(*exact)
+        @Suppress("UNCHECKED_CAST")
+        val exact = Arrays.copyOf(buf, count) as Array<String>
+        return exact.asList()
     }
 
-    private fun readNonAsciiRemainder(start: Int, cur: Int): String {
-        val d = data
-        val n = len
+    private fun readNonAsciiRemainder(start0: Int, cur: Int): String {
+        var d = data
+        var n = len
+        var start = start0
         var p = cur
-        while (p < n) {
-            val b = d[p].toInt()
-            if (b == '"'.code) {
-                pos = p + 1
-                return String(d, start, p - start, StandardCharsets.UTF_8)
+        while (true) {
+            while (p < n) {
+                val b = d[p].toInt()
+                if (b == '"'.code) {
+                    pos = p + 1
+                    return String(d, start, p - start, StandardCharsets.UTF_8)
+                }
+                if (b == '\\'.code) {
+                    return readEscapedString(start, p)
+                }
+                p++
             }
-            if (b == '\\'.code) {
-                return readEscapedString(start, p)
-            }
-            p++
+            val nextP = refillPreserving(start)
+            if (nextP < 0) throw IllegalArgumentException("Unterminated JSON string at $start")
+            d = data
+            n = len
+            start = 0
+            p = nextP
         }
-        throw IllegalArgumentException("Unterminated JSON string at $start")
     }
 
     private fun readString(): String {
         expect('"')
-        val d = data
-        val n = len
-        val start = pos
+        var d = data
+        var n = len
+        var start = pos
         var p = start
-        while (p < n) {
-            val b = d[p].toInt()
-            if (b == '"'.code) {
-                pos = p + 1
-                val count = p - start
-                if (count == 0) return ""
-                return String(d, start, count, StandardCharsets.ISO_8859_1)
+        while (true) {
+            while (p < n) {
+                val b = d[p].toInt()
+                if (b == '"'.code) {
+                    pos = p + 1
+                    val count = p - start
+                    if (count == 0) return ""
+                    return String(d, start, count, StandardCharsets.ISO_8859_1)
+                }
+                if (b == '\\'.code) return readEscapedString(start, p)
+                if (b < 0) return readNonAsciiRemainder(start, p)
+                p++
             }
-            if (b == '\\'.code) return readEscapedString(start, p)
-            if (b < 0) return readNonAsciiRemainder(start, p)
-            p++
+            val nextP = refillPreserving(start)
+            if (nextP < 0) throw IllegalArgumentException("Unterminated JSON string at $start")
+            d = data
+            n = len
+            start = 0
+            p = nextP
         }
-        throw IllegalArgumentException("Unterminated JSON string at $start")
     }
 
     private fun readEscapedString(start: Int, firstEscape: Int): String {
-        val d = data
-        val n = len
         strBuf.setLength(0)
         if (firstEscape > start) {
-            strBuf.append(String(d, start, firstEscape - start, StandardCharsets.UTF_8))
+            strBuf.append(String(data, start, firstEscape - start, StandardCharsets.UTF_8))
         }
-        var p = firstEscape
-        while (p < n) {
-            val b = d[p++].toInt() and 0xFF
+        pos = firstEscape
+        while (true) {
+            val b = nextByteOrThrow()
             if (b == '"'.code) {
-                pos = p
                 return strBuf.toString()
             }
             if (b == '\\'.code) {
-                if (p >= n) break
-                when (val esc = d[p++].toInt() and 0xFF) {
+                when (val esc = nextByteOrThrow()) {
                     '"'.code -> strBuf.append('"')
                     '\\'.code -> strBuf.append('\\')
                     '/'.code -> strBuf.append('/')
@@ -379,16 +511,14 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
                     'u'.code -> {
                         var code = 0
                         repeat(4) {
-                            if (p < n) {
-                                val h = d[p++].toInt() and 0xFF
-                                val v = when (h) {
-                                    in '0'.code..'9'.code -> h - '0'.code
-                                    in 'a'.code..'f'.code -> h - 'a'.code + 10
-                                    in 'A'.code..'F'.code -> h - 'A'.code + 10
-                                    else -> 0
-                                }
-                                code = (code shl 4) or v
+                            val h = nextByteOrThrow()
+                            val v = when (h) {
+                                in '0'.code..'9'.code -> h - '0'.code
+                                in 'a'.code..'f'.code -> h - 'a'.code + 10
+                                in 'A'.code..'F'.code -> h - 'A'.code + 10
+                                else -> 0
                             }
+                            code = (code shl 4) or v
                         }
                         strBuf.append(code.toChar())
                     }
@@ -397,53 +527,64 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
             } else if (b < 0x80) {
                 strBuf.append(b.toChar())
             } else {
-                val seqStart = p - 1
                 val seqLen = when {
                     (b and 0xE0) == 0xC0 -> 2
                     (b and 0xF0) == 0xE0 -> 3
                     (b and 0xF8) == 0xF0 -> 4
                     else -> 1
                 }
-                p = (seqStart + seqLen).coerceAtMost(n)
-                strBuf.append(String(d, seqStart, p - seqStart, StandardCharsets.UTF_8))
+                utf8Buf[0] = b.toByte()
+                for (i in 1 until seqLen) {
+                    if (pos >= len && !ensureAvailable(1)) {
+                        strBuf.append(String(utf8Buf, 0, i, StandardCharsets.UTF_8))
+                        throw IllegalArgumentException("Unterminated escaped JSON string")
+                    }
+                    utf8Buf[i] = data[pos++]
+                }
+                strBuf.append(String(utf8Buf, 0, seqLen, StandardCharsets.UTF_8))
             }
         }
-        throw IllegalArgumentException("Unterminated escaped JSON string")
     }
 
     private fun readInt(): Int {
-        var b = skipWs()
+        val b = skipWs()
         var neg = false
         if (b == '-'.code) {
             neg = true
             pos++
         }
-        val d = data
-        val n = len
-        var p = pos
         var v = 0
-        while (p < n) {
-            val digit = (d[p].toInt() and 0xFF) - '0'.code
-            if (digit !in 0..9) break
-            v = v * 10 + digit
-            p++
+        while (true) {
+            val d = data
+            val n = len
+            var p = pos
+            while (p < n) {
+                val digit = (d[p].toInt() and 0xFF) - '0'.code
+                if (digit !in 0..9) {
+                    pos = p
+                    return if (neg) -v else v
+                }
+                v = v * 10 + digit
+                p++
+            }
+            pos = p
+            if (!ensureAvailable(1)) return if (neg) -v else v
         }
-        pos = p
-        return if (neg) -v else v
     }
 
     private fun consumeLiteral(expected: String) {
         val n = expected.length
-        if (pos + n > len) {
+        if (!ensureAvailable(n)) {
             throw IllegalArgumentException("Truncated JSON literal '$expected'")
         }
         val d = data
+        val p = pos
         for (i in 0 until n) {
-            if ((d[pos + i].toInt() and 0xFF) != expected[i].code) {
+            if ((d[p + i].toInt() and 0xFF) != expected[i].code) {
                 throw IllegalArgumentException("Unexpected JSON literal, expected '$expected'")
             }
         }
-        pos += n
+        pos = p + n
     }
 
     private fun readBoolean(): Boolean {
@@ -465,18 +606,34 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
 
     private fun skipString() {
         expect('"')
-        val d = data
-        val n = len
-        var p = pos
-        while (p < n) {
-            val b = d[p++].toInt()
-            if (b == '"'.code) {
-                pos = p
-                return
+        skipStringBody()
+    }
+
+    private fun skipStringBody() {
+        outer@ while (true) {
+            val d = data
+            val n = len
+            var p = pos
+            while (p < n) {
+                val b = d[p++].toInt()
+                if (b == '"'.code) {
+                    pos = p
+                    return
+                }
+                if (b == '\\'.code) {
+                    if (p < n) {
+                        p++
+                    } else {
+                        pos = p
+                        if (!ensureAvailable(1)) return
+                        pos++
+                        continue@outer
+                    }
+                }
             }
-            if (b == '\\'.code) p++
+            pos = n
+            if (!ensureAvailable(1)) return
         }
-        pos = n
     }
 
     private fun skipValue(depth: Int = 0) {
@@ -519,20 +676,26 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
             'f'.code -> consumeLiteral("false")
             'n'.code -> consumeLiteral("null")
             else -> {
-                val d = data
-                val n = len
-                var p = pos
-                while (p < n) {
-                    val b = d[p].toInt()
-                    if (b == ','.code || b == '}'.code || b == ']'.code || b == 32 || b == 10 || b == 13 || b == 9) break
-                    p++
+                while (true) {
+                    val d = data
+                    val n = len
+                    var p = pos
+                    while (p < n) {
+                        val b = d[p].toInt()
+                        if (b == ','.code || b == '}'.code || b == ']'.code || b == 32 || b == 10 || b == 13 || b == 9) {
+                            pos = p
+                            return
+                        }
+                        p++
+                    }
+                    pos = p
+                    if (!ensureAvailable(1)) return
                 }
-                pos = p
             }
         }
     }
 
-    private fun readStringList(): List<String> {
+    private fun readStringList(initialCap: Int = 8): List<String> {
         expect('[')
         if (skipWs() == ']'.code) {
             pos++
@@ -552,23 +715,36 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
             expect(']')
             return Collections.singletonList(first)
         }
-        val list = ArrayList<String>(8)
-        list.add(first)
+        var buf = strListBuf
+        if (initialCap > buf.size) {
+            buf = arrayOfNulls(initialCap)
+            strListBuf = buf
+        }
+        buf[0] = first
+        var count = 1
         while (true) {
-            list.add(readString())
+            val s = readString()
+            if (count == buf.size) {
+                buf = buf.copyOf(buf.size shl 1)
+                strListBuf = buf
+            }
+            buf[count++] = s
             val p = pos
             if (p < len && data[p].toInt() == ','.code) {
                 pos = p + 1
             } else if (p < len && data[p].toInt() == ']'.code) {
                 pos = p + 1
-                return list
+                break
             } else if (skipWs() == ','.code) {
                 pos++
             } else {
                 expect(']')
-                return list
+                break
             }
         }
+        @Suppress("UNCHECKED_CAST")
+        val exact = Arrays.copyOf(buf, count) as Array<String>
+        return exact.asList()
     }
 
     private fun readSources(): List<CatalogSource> {
@@ -638,7 +814,7 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
                         sawSources = true
                     }
                     "pa" -> {
-                        paDict = readStringList()
+                        paDict = readStringList(initialCap = 2048)
                         sawPa = true
                     }
                     "entries" -> {
@@ -660,19 +836,21 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
         if (deferredGroups != null && paDict.isNotEmpty()) {
             for (d in deferredGroups) {
                 val cur = entries[d.entryIndex]
-                val (resolvedGroups, resolvedFps) = resolveGroups(
+                val resolvedGroups = resolveGroups(
                     gCount = d.paIndices.size,
                     paIndices = d.paIndices,
                     csvs = d.csvs,
                     paDict = paDict,
                     buttons = cur.buttons,
                     explicitFingerprints = if (d.hasExplicitFingerprints) cur.fingerprints else emptyList(),
+                    outFps = fpsHolder,
                 )
                 val updated = cur.copy(
                     commandGroups = resolvedGroups,
-                    fingerprints = resolvedFps,
+                    fingerprints = fpsHolder[0]!!,
                 )
                 updated.initInternedLowers(cur.brandLower, cur.categoryLower, cur.sourceLower)
+                updated.copyMirrorDigestFrom(cur)
                 entries[d.entryIndex] = updated
             }
         }
@@ -691,6 +869,7 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
                 if (resolvedName != cur.sourceName || resolvedLower != cur.sourceLower) {
                     val updated = cur.copy(sourceName = resolvedName)
                     updated.initInternedLowers(cur.brandLower, cur.categoryLower, resolvedLower)
+                    updated.copyMirrorDigestFrom(cur)
                     entries[i] = updated
                 }
             }
@@ -705,19 +884,21 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
         paDict: List<String>,
         buttons: List<String>,
         explicitFingerprints: List<String>,
-    ): Pair<List<ParsedCommandGroup>, List<String>> {
+        outFps: Array<List<String>?>,
+    ): List<ParsedCommandGroup> {
         if (gCount <= 0 || paDict.isEmpty()) {
-            return emptyList<ParsedCommandGroup>() to explicitFingerprints
+            outFps[0] = explicitFingerprints
+            return emptyList()
         }
         if (gCount == 1) {
             val paIdx = paIndices[0]
             return if (paIdx in paDict.indices) {
                 val paStr = paDict[paIdx]
-                val groups = Collections.singletonList(ParsedCommandGroup(paStr, csvs[0]!!, buttons))
-                val fps = if (explicitFingerprints.isEmpty()) Collections.singletonList(paStr) else explicitFingerprints
-                groups to fps
+                outFps[0] = if (explicitFingerprints.isEmpty()) Collections.singletonList(paStr) else explicitFingerprints
+                Collections.singletonList(ParsedCommandGroup(paStr, csvs[0]!!, buttons))
             } else {
-                emptyList<ParsedCommandGroup>() to explicitFingerprints
+                outFps[0] = explicitFingerprints
+                emptyList()
             }
         }
         val gList = ArrayList<ParsedCommandGroup>(gCount)
@@ -730,7 +911,8 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
                 derivedFps?.add(paStr)
             }
         }
-        return gList to (derivedFps ?: explicitFingerprints)
+        outFps[0] = derivedFps ?: explicitFingerprints
+        return gList
     }
 
     private fun readEntries(
@@ -744,11 +926,21 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
             pos++
             return ArrayList(0)
         }
-        val sourceById = HashMap<Int, CatalogSource>(activeSources.size * 2)
-        val sourceLowerById = HashMap<Int, String>(activeSources.size * 2)
+        val sourceNamesFast = arrayOfNulls<String>(8)
+        val sourceLowersFast = arrayOfNulls<String>(8)
+        var sourceById: HashMap<Int, CatalogSource>? = null
+        var sourceLowerById: HashMap<Int, String>? = null
         for (s in activeSources) {
-            sourceById[s.id] = s
-            sourceLowerById[s.id] = IrdbRemoteEntry.resolveSourceLower(s.id, s.name)
+            val lower = IrdbRemoteEntry.resolveSourceLower(s.id, s.name)
+            if (s.id in 0..7) {
+                sourceNamesFast[s.id] = s.name
+                sourceLowersFast[s.id] = lower
+            } else {
+                val m = sourceById ?: HashMap<Int, CatalogSource>(4).also { sourceById = it }
+                val ml = sourceLowerById ?: HashMap<Int, String>(4).also { sourceLowerById = it }
+                m[s.id] = s
+                ml[s.id] = lower
+            }
         }
         val emptyCat = InternedCategory("", "", DeviceCategory.OTHER_IR)
         val emptyBrand = InternedBrand("", "")
@@ -771,9 +963,7 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
 
             if (skipWs() != '}'.code) {
                 while (true) {
-                    val keyCode = readShortEntryKey()
-                    expect(':')
-                    when (keyCode) {
+                    when (readShortEntryKeyAndColon()) {
                         's'.code -> srcId = readInt()
                         'p'.code -> path = readString()
                         'c'.code -> cat = readInternedCategory()
@@ -804,7 +994,10 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
 
             val groups: List<ParsedCommandGroup>
             val fps: List<String>
-            if (gCount > 0 && deferredOut != null) {
+            if (gCount == 0) {
+                groups = emptyList()
+                fps = explicitFingerprints
+            } else if (deferredOut != null) {
                 deferredOut.add(
                     DeferredEntryGroups(
                         entryIndex = out.size,
@@ -815,14 +1008,23 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
                 )
                 groups = emptyList()
                 fps = explicitFingerprints
+            } else if (gCount == 1) {
+                val paIdx = rawGroupPaIdx[0]
+                if (paIdx in paDict.indices) {
+                    val paStr = paDict[paIdx]
+                    groups = Collections.singletonList(ParsedCommandGroup(paStr, rawGroupCsv[0]!!, buttons))
+                    fps = if (explicitFingerprints.isEmpty()) Collections.singletonList(paStr) else explicitFingerprints
+                } else {
+                    groups = emptyList()
+                    fps = explicitFingerprints
+                }
             } else {
-                val resolved = resolveGroups(gCount, rawGroupPaIdx, rawGroupCsv, paDict, buttons, explicitFingerprints)
-                groups = resolved.first
-                fps = resolved.second
+                groups = resolveGroups(gCount, rawGroupPaIdx, rawGroupCsv, paDict, buttons, explicitFingerprints, fpsHolder)
+                fps = fpsHolder[0]!!
             }
 
-            val srcName = sourceById[srcId]?.name ?: "Flipper-IRDB"
-            val srcLower = sourceLowerById[srcId] ?: "flipper-irdb"
+            val srcName = (if (srcId in 0..7) sourceNamesFast[srcId] else sourceById?.get(srcId)?.name) ?: "Flipper-IRDB"
+            val srcLower = (if (srcId in 0..7) sourceLowersFast[srcId] else sourceLowerById?.get(srcId)) ?: "flipper-irdb"
             val entry = IrdbRemoteEntry(
                 path = path,
                 category = cat.name,
@@ -840,6 +1042,9 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
                 exactSignalHash = exactHash,
             )
             entry.initInternedLowers(brand.lower, cat.lower, srcLower)
+            if (!exactHash.isNullOrEmpty() && srcId != IrdbRemoteEntry.SOURCE_STATEFUL_AC) {
+                IrdbMirrorDigest.initPrecomputedDigest(entry, cat.exactSeedLo, cat.exactSeedHi, exactHash)
+            }
             out.add(entry)
 
             val p = pos
@@ -911,6 +1116,7 @@ internal class IrdbCatalogParser(private val data: ByteArray) {
     }
 
     companion object {
+        private const val STREAM_BUF_SIZE = 65_536
         private const val MAX_SKIP_DEPTH = 64
         private const val MAX_EXPECTED_ENTRIES = 100_000
     }

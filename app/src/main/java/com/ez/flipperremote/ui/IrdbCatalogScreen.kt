@@ -41,6 +41,7 @@ import kotlinx.coroutines.delay
 fun IrdbCatalogScreen(
     viewModel: MainViewModel,
     onBack: () -> Unit,
+    isCurrentRoute: Boolean = true,
 ) {
     val ui by viewModel.catalog.irdbUi.collectAsState()
     val query by viewModel.catalog.irdbQuery.collectAsState()
@@ -81,7 +82,9 @@ fun IrdbCatalogScreen(
     val isBrowseLanding = preview == null && query.isBlank() && !hasAnyCategory &&
         ui.selectedBrand == null && activeFilterCount == 0
 
-    BackHandler(enabled = preview == null && (ui.selectedBrand != null || (hasAnyCategory && query.isBlank()))) {
+    BackHandler(
+        enabled = isCurrentRoute && preview == null && (ui.selectedBrand != null || (hasAnyCategory && query.isBlank())),
+    ) {
         when {
             ui.selectedBrand != null -> viewModel.catalog.selectIrdbBrand(null)
             hasAnyCategory && query.isBlank() -> {

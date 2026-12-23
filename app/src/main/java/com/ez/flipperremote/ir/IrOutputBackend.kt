@@ -16,6 +16,12 @@ interface IrOutputBackend {
      */
     fun shouldHandleTransmit(hasBuiltInIr: Boolean): Boolean
 
+    /**
+     * Suspends until the backend finishes its initial transport probe (or a short timeout),
+     * so cold-process transmissions never evaluate a stale placeholder status.
+     */
+    suspend fun awaitReady() {}
+
     /** Sends an encoded IR burst (and optional original parsed signal) over the active external transport. */
     suspend fun transmit(burst: IrBurst, signal: IrSignal? = null): Result<Unit>
 }

@@ -19,6 +19,12 @@ internal class CatalogLookupIndex private constructor(
         val names: Array<String>,
         val postings: Array<IntArray>,
         val isConverted: BooleanArray,
+        val entryCatIndex: ShortArray,
+    )
+
+    internal class MirrorGroupTable(
+        val groupIds: IntArray,
+        val groupCount: Int,
     )
 
     internal class CachedEmptySearch(
@@ -33,6 +39,15 @@ internal class CatalogLookupIndex private constructor(
 
     @Volatile
     private var _sortedCategories: SortedCategoryTable? = null
+
+    @Volatile
+    private var _sourceIndex: HashMap<Int, IntArray>? = null
+
+    @Volatile
+    private var _nonConvertedMirrorGroups: MirrorGroupTable? = null
+
+    @Volatile
+    private var _fullMirrorGroups: MirrorGroupTable? = null
 
     @Volatile
     private var _brandIndex: HashMap<String, IntArray>? = null
@@ -62,6 +77,9 @@ internal class CatalogLookupIndex private constructor(
     private var _rawByEncBuilt: Boolean = false
 
     @Volatile
+    private var _rawPrefilterMasks: LongArray? = null
+
+    @Volatile
     private var _cmdBloom64: LongArray? = null
 
     @Volatile
@@ -81,8 +99,183 @@ internal class CatalogLookupIndex private constructor(
 
     val hasTrigramIndex: Boolean get() = _trigramIndex != null
 
+    fun hasMirrorGroupTable(includeConverted: Boolean): Boolean =
+        if (includeConverted) _fullMirrorGroups != null else (_nonConvertedMirrorGroups != null || _fullMirrorGroups != null)
+
     fun entriesForCategory(category: String): IntArray =
         categoryIndex()[category] ?: EMPTY_INTS
+
+    fun entriesForSource(sourceId: Int): IntArray =
+        sourceIndex()[sourceId] ?: EMPTY_INTS
+
+    /**
+     * Lazily assigns dense mirror group IDs `0 until groupCount` (or `-1` if an entry has no
+     * mirror digest) in a single `IntArray(entries.size)` (~50 KB for 12.7k entries).
+     *
+     * Because converted categories (`"Converted (...)"`) are disjoint from non-converted
+     * categories in `mirrorDigest`, the default `includeConverted = false` table skips all
+     * converted entries so cold startup/search never hashes unneeded converted mirrors; calling
+     * with `includeConverted = true` extends the table lazily on demand.
+     */
+    fun mirrorGroupTable(includeConverted: Boolean = true): MirrorGroupTable {
+        if (!includeConverted) {
+            _nonConvertedMirrorGroups?.let { return it }
+            _fullMirrorGroups?.let { return it }
+        } else {
+            _fullMirrorGroups?.let { return it }
+        }
+        return synchronized(this) {
+            if (!includeConverted) {
+                _nonConvertedMirrorGroups?.let { return@synchronized it }
+                _fullMirrorGroups?.let { return@synchronized it }
+                val built = buildMirrorGroupTable(onlyConverted = false, base = null)
+                _nonConvertedMirrorGroups = built
+                built
+            } else {
+                _fullMirrorGroups?.let { return@synchronized it }
+                val base = _nonConvertedMirrorGroups
+                val built = if (base != null) {
+                    buildMirrorGroupTable(onlyConverted = true, base = base)
+                } else {
+                    buildFullMirrorGroupTable()
+                }
+                _fullMirrorGroups = built
+                built
+            }
+        }
+    }
+
+    private fun buildMirrorGroupTable(
+        onlyConverted: Boolean,
+        base: MirrorGroupTable?,
+    ): MirrorGroupTable {
+        val list = entries
+        val n = list.size
+        val groupIds = base?.groupIds?.copyOf() ?: IntArray(n) { -1 }
+        var nextId = base?.groupCount ?: 0
+        var cap = 16
+        val targetCap = minOf(n, 4096) * 2
+        while (cap < targetCap) cap = cap shl 1
+        var mask = cap - 1
+        var tLo = LongArray(cap)
+        var tHi = LongArray(cap)
+        var tIdPlusOne = IntArray(cap)
+        var tableEntries = 0
+
+        for (i in 0 until n) {
+            val e = list[i]
+            if (e.isConverted != onlyConverted) continue
+            if (!IrdbMirrorDigest.ensureMirrorDigest(e)) continue
+            val lo = e.mirrorDigestLo
+            val hi = e.mirrorDigestHi
+            if ((tableEntries + 1) * 2 >= cap) {
+                val newCap = cap shl 1
+                val newMask = newCap - 1
+                val nLo = LongArray(newCap)
+                val nHi = LongArray(newCap)
+                val nId = IntArray(newCap)
+                for (s in 0 until cap) {
+                    val idp = tIdPlusOne[s]
+                    if (idp != 0) {
+                        val oLo = tLo[s]
+                        val oHi = tHi[s]
+                        var ns = (oLo xor (oLo ushr 32) xor oHi).toInt() and newMask
+                        while (nId[ns] != 0) ns = (ns + 1) and newMask
+                        nLo[ns] = oLo
+                        nHi[ns] = oHi
+                        nId[ns] = idp
+                    }
+                }
+                cap = newCap
+                mask = newMask
+                tLo = nLo
+                tHi = nHi
+                tIdPlusOne = nId
+            }
+            var slot = (lo xor (lo ushr 32) xor hi).toInt() and mask
+            while (true) {
+                val cur = tIdPlusOne[slot]
+                if (cur == 0) {
+                    val assigned = nextId++
+                    tIdPlusOne[slot] = assigned + 1
+                    tLo[slot] = lo
+                    tHi[slot] = hi
+                    tableEntries++
+                    groupIds[i] = assigned
+                    break
+                }
+                if (tLo[slot] == lo && tHi[slot] == hi) {
+                    groupIds[i] = cur - 1
+                    break
+                }
+                slot = (slot + 1) and mask
+            }
+        }
+        return MirrorGroupTable(groupIds, nextId)
+    }
+
+    private fun buildFullMirrorGroupTable(): MirrorGroupTable {
+        val list = entries
+        val n = list.size
+        val groupIds = IntArray(n) { -1 }
+        var cap = 16
+        val targetCap = minOf(n, 4096) * 2
+        while (cap < targetCap) cap = cap shl 1
+        var mask = cap - 1
+        var tLo = LongArray(cap)
+        var tHi = LongArray(cap)
+        var tIdPlusOne = IntArray(cap)
+        var nextId = 0
+
+        for (i in 0 until n) {
+            val e = list[i]
+            if (!IrdbMirrorDigest.ensureMirrorDigest(e)) continue
+            val lo = e.mirrorDigestLo
+            val hi = e.mirrorDigestHi
+            if ((nextId + 1) * 2 >= cap) {
+                val newCap = cap shl 1
+                val newMask = newCap - 1
+                val nLo = LongArray(newCap)
+                val nHi = LongArray(newCap)
+                val nId = IntArray(newCap)
+                for (s in 0 until cap) {
+                    val idp = tIdPlusOne[s]
+                    if (idp != 0) {
+                        val oLo = tLo[s]
+                        val oHi = tHi[s]
+                        var ns = (oLo xor (oLo ushr 32) xor oHi).toInt() and newMask
+                        while (nId[ns] != 0) ns = (ns + 1) and newMask
+                        nLo[ns] = oLo
+                        nHi[ns] = oHi
+                        nId[ns] = idp
+                    }
+                }
+                cap = newCap
+                mask = newMask
+                tLo = nLo
+                tHi = nHi
+                tIdPlusOne = nId
+            }
+            var slot = (lo xor (lo ushr 32) xor hi).toInt() and mask
+            while (true) {
+                val cur = tIdPlusOne[slot]
+                if (cur == 0) {
+                    val assigned = nextId++
+                    tIdPlusOne[slot] = assigned + 1
+                    tLo[slot] = lo
+                    tHi[slot] = hi
+                    groupIds[i] = assigned
+                    break
+                }
+                if (tLo[slot] == lo && tHi[slot] == hi) {
+                    groupIds[i] = cur - 1
+                    break
+                }
+                slot = (slot + 1) and mask
+            }
+        }
+        return MirrorGroupTable(groupIds, nextId)
+    }
 
     fun sortedCategories(curatedOrder: Map<String, Int>): SortedCategoryTable {
         _sortedCategories?.let { return it }
@@ -101,7 +294,15 @@ internal class CatalogLookupIndex private constructor(
             val names = Array(count) { list[it].first }
             val postings = Array(count) { list[it].second }
             val converted = BooleanArray(count) { list[it].first.startsWith("Converted (") }
-            val table = SortedCategoryTable(names, postings, converted)
+            val entryCatIndex = ShortArray(entries.size)
+            for (c in 0 until count) {
+                val arr = postings[c]
+                val cs = c.toShort()
+                for (k in arr.indices) {
+                    entryCatIndex[arr[k]] = cs
+                }
+            }
+            val table = SortedCategoryTable(names, postings, converted, entryCatIndex)
             _sortedCategories = table
             table
         }
@@ -210,6 +411,32 @@ internal class CatalogLookupIndex private constructor(
             'S' -> _rawByEncS ?: EMPTY_INTS
             'M' -> _rawByEncM ?: EMPTY_INTS
             else -> rawEntryIndices()
+        }
+    }
+
+    /**
+     * Lazy 64-bit raw waveform prefilter mask per entry (bits 0..39 = bitCount/4 buckets,
+     * bit 40 = hdrMark100==0, bits 41..63 = hdrMark100>0 buckets of width 8).
+     * Built directly from compact `rawSigTokens` without allocating `RawWaveformSignature` objects.
+     */
+    fun rawPrefilterMasks(): LongArray {
+        _rawPrefilterMasks?.let { return it }
+        return synchronized(this) {
+            _rawPrefilterMasks?.let { return@synchronized it }
+            val list = entries
+            val masks = LongArray(list.size)
+            val allRaw = rawEntryIndices()
+            for (k in allRaw.indices) {
+                val idx = allRaw[k]
+                val toks = list[idx].rawSigTokens
+                var m = 0L
+                for (j in toks.indices) {
+                    m = m or rawTokenPrefilterMask(toks[j])
+                }
+                masks[idx] = m
+            }
+            _rawPrefilterMasks = masks
+            masks
         }
     }
 
@@ -334,6 +561,34 @@ internal class CatalogLookupIndex private constructor(
                 arr[off[0]++] = i
             }
             _categoryIndex = map
+            map
+        }
+    }
+
+    private fun sourceIndex(): HashMap<Int, IntArray> {
+        _sourceIndex?.let { return it }
+        return synchronized(this) {
+            _sourceIndex?.let { return@synchronized it }
+            val list = entries
+            val counts = HashMap<Int, IntArray>(8)
+            for (i in list.indices) {
+                val sid = list[i].sourceId
+                val c = counts[sid] ?: IntArray(1).also { counts[sid] = it }
+                c[0]++
+            }
+            val map = HashMap<Int, IntArray>(counts.size * 2)
+            val offsets = HashMap<Int, IntArray>(counts.size * 2)
+            for ((sid, c) in counts) {
+                map[sid] = IntArray(c[0])
+                offsets[sid] = IntArray(1)
+            }
+            for (i in list.indices) {
+                val sid = list[i].sourceId
+                val arr = map[sid]!!
+                val off = offsets[sid]!!
+                arr[off[0]++] = i
+            }
+            _sourceIndex = map
             map
         }
     }
@@ -473,6 +728,63 @@ internal class CatalogLookupIndex private constructor(
 
         private fun byteToHexUpper(v: Int): String =
             String(charArrayOf(HEX_DIGITS[(v ushr 4) and 0xF], HEX_DIGITS[v and 0xF]))
+
+        /**
+         * Extracts `(bitCountBucketBit | hdrMarkBucketBit)` directly from a compact raw signature
+         * token (`<enc>:<bitCount>:<hdrM>:<hdrS>:...`) with zero allocations.
+         */
+        internal fun rawTokenPrefilterMask(tok: String): Long {
+            val len = tok.length
+            if (len < 6 || tok[1] != ':') return -1L
+            var i = 2
+            var bitCount = 0
+            while (i < len) {
+                val c = tok[i]
+                if (c == ':') break
+                val d = c - '0'
+                if (d !in 0..9) return -1L
+                bitCount = bitCount * 10 + d
+                i++
+            }
+            if (i >= len - 1 || tok[i] != ':') return -1L
+            i++
+            var hdrM = 0
+            var hdrDigits = 0
+            while (i < len) {
+                val c = tok[i]
+                if (c == ':') break
+                val d = c - '0'
+                if (d !in 0..9) return -1L
+                hdrM = hdrM * 10 + d
+                hdrDigits++
+                i++
+            }
+            if (hdrDigits == 0) return -1L
+            val bitBucket = (bitCount ushr 2).coerceIn(0, 39)
+            val hdrBit = if (hdrM == 0) 40 else 41 + ((hdrM - 1) ushr 3).coerceIn(0, 22)
+            return (1L shl bitBucket) or (1L shl hdrBit)
+        }
+
+        internal fun queryRawBitMask(qBits: Int): Long {
+            val minC = maxOf(0, qBits - maxOf(2, (qBits * 12 + 50) / 100) - 1)
+            val maxC = ((qBits + 3) * 100) / 88 + 2
+            val loB = (minC ushr 2).coerceIn(0, 39)
+            val hiB = (maxC ushr 2).coerceIn(0, 39)
+            var mask = 0L
+            for (b in loB..hiB) mask = mask or (1L shl b)
+            return mask
+        }
+
+        internal fun queryRawHdrMask(qHdrM: Int): Long {
+            if (qHdrM == 0) return 1L shl 40
+            val minH = maxOf(1, qHdrM - maxOf(3, (qHdrM ushr 2) + 1) - 1)
+            val maxH = ((qHdrM + 3) * 4) / 3 + 2
+            val loH = ((minH - 1) ushr 3).coerceIn(0, 22)
+            val hiH = ((maxH - 1) ushr 3).coerceIn(0, 22)
+            var mask = 0L
+            for (h in loH..hiH) mask = mask or (1L shl (41 + h))
+            return mask
+        }
 
         private class CacheSlot(
             val listRef: WeakReference<List<IrdbRemoteEntry>>,

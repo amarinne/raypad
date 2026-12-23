@@ -246,6 +246,12 @@ class CatalogCoordinator(
         }
     }
 
+    internal fun ensureIndexLoaded() {
+        if (_irdbUi.value.categories.isEmpty()) {
+            loadIrdbIndexIfNeeded()
+        }
+    }
+
     private fun loadIrdbIndexIfNeeded(initialCategory: String? = null) {
         if (_irdbUi.value.categories.isNotEmpty()) {
             if (initialCategory != null) {

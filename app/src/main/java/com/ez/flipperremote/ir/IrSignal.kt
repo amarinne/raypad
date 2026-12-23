@@ -44,7 +44,7 @@ object IrFileCodec {
     fun parse(content: String): List<IrSignal> {
         val len = content.length
         if (len == 0) return emptyList()
-        val out = ArrayList<IrSignal>(16)
+        val out = ArrayList<IrSignal>((len ushr 7).coerceIn(8, 128))
 
         var hasAnyField = false
         var name = ""
@@ -55,6 +55,11 @@ object IrFileCodec {
         var frequency = ""
         var dutyCycle = ""
         var data = ""
+
+        var lastProtocol = ""
+        var lastAddress = ""
+        var lastFrequency = ""
+        var lastDutyCycle = ""
 
         fun flushBlock() {
             if (!hasAnyField) return
@@ -116,24 +121,24 @@ object IrFileCodec {
 
             var vs = colon + 1
             while (vs < e && content[vs] <= ' ') vs++
+            val vLen = e - vs
 
             when (kLen) {
                 4 -> when (content[s]) {
-                    'n' -> if (content.regionMatches(s, "name", 0, 4)) {
+                    'n' -> if (content[s + 1] == 'a' && content[s + 2] == 'm' && content[s + 3] == 'e') {
                         if (hasAnyField) flushBlock()
                         hasAnyField = true
                         name = content.substring(vs, e)
                     }
-                    't' -> if (content.regionMatches(s, "type", 0, 4)) {
+                    't' -> if (content[s + 1] == 'y' && content[s + 2] == 'p' && content[s + 3] == 'e') {
                         hasAnyField = true
-                        val vLen = e - vs
                         typeKind = when {
-                            vLen == 6 && content.regionMatches(vs, "parsed", 0, 6, ignoreCase = true) -> 1
-                            vLen == 3 && content.regionMatches(vs, "raw", 0, 3, ignoreCase = true) -> 2
+                            vLen == 6 && (content[vs] == 'p' || content[vs] == 'P') && content.regionMatches(vs, "parsed", 0, 6, ignoreCase = true) -> 1
+                            vLen == 3 && (content[vs] == 'r' || content[vs] == 'R') && content.regionMatches(vs, "raw", 0, 3, ignoreCase = true) -> 2
                             else -> 0
                         }
                     }
-                    'd' -> if (content.regionMatches(s, "data", 0, 4)) {
+                    'd' -> if (content[s + 1] == 'a' && content[s + 2] == 't' && content[s + 3] == 'a') {
                         hasAnyField = true
                         data = content.substring(vs, e)
                     }
@@ -141,7 +146,11 @@ object IrFileCodec {
                 7 -> when (content[s]) {
                     'a' -> if (content.regionMatches(s, "address", 0, 7)) {
                         hasAnyField = true
-                        address = content.substring(vs, e)
+                        address = if (vLen == lastAddress.length && content.regionMatches(vs, lastAddress, 0, vLen)) {
+                            lastAddress
+                        } else {
+                            content.substring(vs, e).also { lastAddress = it }
+                        }
                     }
                     'c' -> if (content.regionMatches(s, "command", 0, 7)) {
                         hasAnyField = true
@@ -150,15 +159,27 @@ object IrFileCodec {
                 }
                 8 -> if (content[s] == 'p' && content.regionMatches(s, "protocol", 0, 8)) {
                     hasAnyField = true
-                    protocol = content.substring(vs, e)
+                    protocol = if (vLen == lastProtocol.length && content.regionMatches(vs, lastProtocol, 0, vLen)) {
+                        lastProtocol
+                    } else {
+                        content.substring(vs, e).also { lastProtocol = it }
+                    }
                 }
                 9 -> if (content[s] == 'f' && content.regionMatches(s, "frequency", 0, 9)) {
                     hasAnyField = true
-                    frequency = content.substring(vs, e)
+                    frequency = if (vLen == lastFrequency.length && content.regionMatches(vs, lastFrequency, 0, vLen)) {
+                        lastFrequency
+                    } else {
+                        content.substring(vs, e).also { lastFrequency = it }
+                    }
                 }
                 10 -> if (content[s] == 'd' && content.regionMatches(s, "duty_cycle", 0, 10)) {
                     hasAnyField = true
-                    dutyCycle = content.substring(vs, e)
+                    dutyCycle = if (vLen == lastDutyCycle.length && content.regionMatches(vs, lastDutyCycle, 0, vLen)) {
+                        lastDutyCycle
+                    } else {
+                        content.substring(vs, e).also { lastDutyCycle = it }
+                    }
                 }
             }
         }

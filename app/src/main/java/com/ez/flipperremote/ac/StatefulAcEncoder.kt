@@ -137,7 +137,7 @@ data class AcState(
     fun clampedFor(family: AcProtocolFamily): AcState {
         val t = tempC.coerceIn(family.minTempC, family.maxTempC)
         val half = tempHalf && family.capabilities.halfDegree && t < family.maxTempC
-        return copy(tempC = t, tempHalf = half)
+        return if (t == tempC && half == tempHalf) this else copy(tempC = t, tempHalf = half)
     }
 
     /** Resets features [caps] cannot encode, so the display never shows a feature the AC did not get. */
@@ -356,11 +356,56 @@ object StatefulAcEncoder {
         return sb.toString()
     }
 
+    private val COOLIX_TEMP_CODES = intArrayOf(0x0, 0x1, 0x3, 0x2, 0x6, 0x7, 0x5, 0x4, 0xC, 0xD, 0x9, 0x8, 0xA, 0xB)
+    private val DAIKIN_FRAME_2 = intArrayOf(0x11, 0xDA, 0x27, 0x00, 0x42, 0x00, 0x00, 0x54)
+    private val PANASONIC_HDR = intArrayOf(0x02, 0x20, 0xE0, 0x04, 0x00, 0x00, 0x00, 0x06)
+    private val SAMSUNG_SEC0 = applySamsungChecksum(intArrayOf(0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0xF0))
+
+    private val scratchBytes = ThreadLocal.withInitial { IntArray(20) }
+
+    private val DAIKIN_PREAMBLE = intArrayOf(
+        420, 440, 420, 440, 420, 440, 420, 440, 420, 440, 420, 25200,
+    )
+    private val COOLIX_MSB_NIB = buildMsbNibbleTable(560, 560, 1690)
+    private val MIDEA_MSB_NIB = buildMsbNibbleTable(560, 560, 1640)
+    private val MIDEA_INV_MSB_NIB = buildMsbNibbleTable(560, 1640, 560)
+    private val DAIKIN_LSB_NIB = buildLsbNibbleTable(420, 440, 1300)
+    private val PANASONIC_LSB_NIB = buildLsbNibbleTable(415, 470, 1255)
+    private val AUX_LSB_NIB = buildLsbNibbleTable(550, 550, 1693)
+    private val MITSUBISHI_LSB_NIB = buildLsbNibbleTable(490, 385, 1225)
+    private val GREE_LSB_NIB = buildLsbNibbleTable(630, 560, 1660)
+    private val LG_MSB_NIB = buildMsbNibbleTable(530, 540, 1565)
+    private val SAMSUNG_LSB_NIB = buildLsbNibbleTable(510, 495, 1495)
+    private val TOSHIBA_MSB_NIB = buildMsbNibbleTable(540, 550, 1620)
+    private val SHARP_LSB_NIB = buildLsbNibbleTable(465, 460, 1420)
+
+    private val DAIKIN_FRAME_2_PULSES = IntArray(132).also { out ->
+        var p = writePdmFrameLsb(out, 0, DAIKIN_FRAME_2, 8, 3500, 1700, DAIKIN_LSB_NIB)
+        out[p++] = 420; out[p] = 34700
+    }
+    private val PANASONIC_HDR_PULSES = IntArray(132).also { out ->
+        var p = writePdmFrameLsb(out, 0, PANASONIC_HDR, 8, 3490, 1740, PANASONIC_LSB_NIB)
+        out[p++] = 415; out[p] = 10010
+    }
+    private val SAMSUNG_SEC0_PULSES = IntArray(118).also { out ->
+        out[0] = 600; out[1] = 17800
+        var p = writePdmFrameLsb(out, 2, SAMSUNG_SEC0, 7, 3000, 8950, SAMSUNG_LSB_NIB)
+        out[p++] = 510; out[p] = 2970
+    }
+
     internal fun buildCoolixBytes(state: AcState): IntArray {
-        if (!state.power) return intArrayOf(0xB2, 0x7B, 0xE0)
-        val tempCodes = intArrayOf(0x0, 0x1, 0x3, 0x2, 0x6, 0x7, 0x5, 0x4, 0xC, 0xD, 0x9, 0x8, 0xA, 0xB)
-        val tempIdx = (state.tempC - 17).coerceIn(0, tempCodes.lastIndex)
-        val tempNib = if (state.mode == AcMode.FAN) 0xE else tempCodes[tempIdx]
+        val out = IntArray(3)
+        fillCoolixBytes(state, out)
+        return out
+    }
+
+    private fun fillCoolixBytes(state: AcState, bytes: IntArray) {
+        if (!state.power) {
+            bytes[0] = 0xB2; bytes[1] = 0x7B; bytes[2] = 0xE0
+            return
+        }
+        val tempIdx = (state.tempC - 17).coerceIn(0, COOLIX_TEMP_CODES.lastIndex)
+        val tempNib = if (state.mode == AcMode.FAN) 0xE else COOLIX_TEMP_CODES[tempIdx]
         val modeBits = when (state.mode) {
             AcMode.COOL -> 0x0; AcMode.DRY, AcMode.FAN -> 0x4; AcMode.AUTO -> 0x8; AcMode.HEAT -> 0xC
         }
@@ -368,27 +413,45 @@ object StatefulAcEncoder {
             AcFanSpeed.AUTO -> 0xB; AcFanSpeed.LOW -> 0x9; AcFanSpeed.MEDIUM -> 0x5
             AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0x3
         }
-        return intArrayOf(0xB2, ((fanBits shl 4) or 0xF) and 0xFF, ((tempNib shl 4) or modeBits) and 0xFF)
+        bytes[0] = 0xB2
+        bytes[1] = ((fanBits shl 4) or 0xF) and 0xFF
+        bytes[2] = ((tempNib shl 4) or modeBits) and 0xFF
     }
 
-    private fun encodeCoolix(state: AcState): IntArray = coolixPattern(buildCoolixBytes(state))
+    private fun encodeCoolix(state: AcState): IntArray {
+        val buf = scratchBytes.get()!!
+        fillCoolixBytes(state, buf)
+        return coolixPattern3(buf[0], buf[1], buf[2])
+    }
 
-    private fun coolixPattern(base: IntArray): IntArray {
-        val frame = IntArray(6)
-        for (i in 0 until 3) {
-            frame[i * 2] = base[i] and 0xFF
-            frame[i * 2 + 1] = base[i].inv() and 0xFF
-        }
-        val out = ArrayList<Int>(210)
-        repeat(2) { rep ->
-            appendPdmFrame(out, frame, true, 4500, 4500, 560, 560, 1690)
-            out.add(560); out.add(if (rep == 0) 5200 else 10000)
-        }
-        return out.toIntArray()
+    private fun coolixPattern(base: IntArray): IntArray =
+        coolixPattern3(base[0], base[1], base[2])
+
+    private fun coolixPattern3(b0: Int, b1: Int, b2: Int): IntArray {
+        val out = IntArray(200)
+        val tbl = COOLIX_MSB_NIB
+        out[0] = 4500; out[1] = 4500
+        var p = 2
+        p = writeByteMsbTbl(out, p, b0 and 0xFF, tbl)
+        p = writeByteMsbTbl(out, p, b0.inv() and 0xFF, tbl)
+        p = writeByteMsbTbl(out, p, b1 and 0xFF, tbl)
+        p = writeByteMsbTbl(out, p, b1.inv() and 0xFF, tbl)
+        p = writeByteMsbTbl(out, p, b2 and 0xFF, tbl)
+        p = writeByteMsbTbl(out, p, b2.inv() and 0xFF, tbl)
+        out[p++] = 560; out[p++] = 5200
+        System.arraycopy(out, 0, out, p, 98)
+        p += 98
+        out[p++] = 560; out[p] = 10000
+        return out
     }
 
     internal fun buildMidea48Bytes(state: AcState): IntArray {
         val bytes = IntArray(6)
+        fillMidea48Bytes(state, bytes)
+        return bytes
+    }
+
+    private fun fillMidea48Bytes(state: AcState, bytes: IntArray) {
         bytes[0] = 0xA1
         val powerBit = if (state.power) 0x80 else 0x00
         val modeBits = when (state.mode) {
@@ -403,33 +466,41 @@ object StatefulAcEncoder {
         bytes[3] = if (state.swing) 0xFE else 0xFF
         bytes[4] = 0xFF
         bytes[5] = sumChecksum(bytes, 5)
-        return bytes
     }
 
     private fun encodeMidea48(state: AcState): IntArray {
-        val primary = buildMidea48Bytes(state)
-        val inverted = IntArray(6) { primary[it].inv() and 0xFF }
-        val out = ArrayList<Int>(210)
-        appendPdmFrame(out, primary, true, 4500, 4300, 560, 560, 1640)
-        out.add(560); out.add(4500)
-        appendPdmFrame(out, inverted, true, 4500, 4300, 560, 560, 1640)
-        out.add(560); out.add(10000)
-        return out.toIntArray()
+        val primary = scratchBytes.get()!!
+        fillMidea48Bytes(state, primary)
+        val out = IntArray(200)
+        var p = writePdmFrameMsb(out, 0, primary, 6, 4500, 4300, MIDEA_MSB_NIB)
+        out[p++] = 560; out[p++] = 4500
+        p = writePdmFrameMsb(out, p, primary, 6, 4500, 4300, MIDEA_INV_MSB_NIB)
+        out[p++] = 560; out[p] = 10000
+        return out
     }
 
     internal fun buildDaikinFrame1(state: AcState): IntArray {
-        val bytes = intArrayOf(
-            0x11, 0xDA, 0x27, 0x00, 0xC5, 0x00,
-            if (state.comfort) 0x10 else 0x00,
-            0x00,
-        )
-        bytes[7] = sumChecksum(bytes, 7)
+        val bytes = IntArray(8)
+        fillDaikinFrame1(state, bytes)
         return bytes
+    }
+
+    private fun fillDaikinFrame1(state: AcState, bytes: IntArray) {
+        bytes[0] = 0x11; bytes[1] = 0xDA; bytes[2] = 0x27; bytes[3] = 0x00
+        bytes[4] = 0xC5; bytes[5] = 0x00
+        bytes[6] = if (state.comfort) 0x10 else 0x00
+        bytes[7] = sumChecksum(bytes, 7)
     }
 
     internal fun buildDaikinBytes(state: AcState): IntArray {
         val bytes = IntArray(19)
+        fillDaikinBytes(state, bytes)
+        return bytes
+    }
+
+    private fun fillDaikinBytes(state: AcState, bytes: IntArray) {
         bytes[0] = 0x11; bytes[1] = 0xDA; bytes[2] = 0x27
+        bytes[3] = 0; bytes[4] = 0
         val modeNib = when (state.mode) {
             AcMode.AUTO -> 0x0; AcMode.DRY -> 0x2; AcMode.COOL -> 0x3; AcMode.HEAT -> 0x4; AcMode.FAN -> 0x6
         }
@@ -439,6 +510,7 @@ object StatefulAcEncoder {
         val offTimerBit = if (offHours > 0) 0x04 else 0x00
         bytes[5] = ((modeNib shl 4) or offTimerBit or onTimerBit or if (state.power) 0x09 else 0x08) and 0xFF
         bytes[6] = (state.tempC * 2 + if (state.tempHalf) 1 else 0) and 0xFF
+        bytes[7] = 0
         val fanNib = when (state.fan) {
             AcFanSpeed.AUTO -> 0xA; AcFanSpeed.LOW -> 0x3; AcFanSpeed.MEDIUM -> 0x5
             AcFanSpeed.HIGH -> 0x7; AcFanSpeed.TURBO -> 0xB
@@ -452,32 +524,36 @@ object StatefulAcEncoder {
         bytes[11] = (((offMinutes and 0x0F) shl 4) or ((onMinutes ushr 8) and 0x0F)) and 0xFF
         bytes[12] = (offMinutes ushr 4) and 0xFF
         bytes[13] = (if (state.powerful) 0x01 else 0x00) or (if (state.quiet) 0x20 else 0x00)
+        bytes[14] = 0
         bytes[15] = 0xC1
         bytes[16] = 0x80 or (if (state.sensor) 0x02 else 0x00) or (if (state.eco) 0x04 else 0x00)
+        bytes[17] = 0
         bytes[18] = sumChecksum(bytes, 18)
-        return bytes
     }
 
     private fun encodeDaikin(state: AcState): IntArray {
-        val frame1 = buildDaikinFrame1(state)
-        val frame2 = intArrayOf(0x11, 0xDA, 0x27, 0x00, 0x42, 0x00, 0x00, 0x54)
-        val frame3 = buildDaikinBytes(state)
-        val out = ArrayList<Int>(620)
-        repeat(5) { out.add(420); out.add(440) }
-        out.add(420); out.add(25200)
-        appendPdmFrame(out, frame1, false, 3500, 1700, 420, 440, 1300)
-        out.add(420); out.add(34700)
-        appendPdmFrame(out, frame2, false, 3500, 1700, 420, 440, 1300)
-        out.add(420); out.add(34700)
-        appendPdmFrame(out, frame3, false, 3500, 1700, 420, 440, 1300)
-        out.add(420); out.add(10000)
-        return out.toIntArray()
+        val buf = scratchBytes.get()!!
+        val out = IntArray(584)
+        System.arraycopy(DAIKIN_PREAMBLE, 0, out, 0, 12)
+        fillDaikinFrame1(state, buf)
+        var p = writePdmFrameLsb(out, 12, buf, 8, 3500, 1700, DAIKIN_LSB_NIB)
+        out[p++] = 420; out[p++] = 34700
+        System.arraycopy(DAIKIN_FRAME_2_PULSES, 0, out, p, 132)
+        p += 132
+        fillDaikinBytes(state, buf)
+        p = writePdmFrameLsb(out, p, buf, 19, 3500, 1700, DAIKIN_LSB_NIB)
+        out[p++] = 420; out[p] = 10000
+        return out
     }
 
     internal fun buildPanasonicFrames(state: AcState): Pair<IntArray, IntArray> {
-        val hdr = intArrayOf(0x02, 0x20, 0xE0, 0x04, 0x00, 0x00, 0x00, 0x06)
         val body = IntArray(19)
-        body[0] = 0x02; body[1] = 0x20; body[2] = 0xE0; body[3] = 0x04
+        fillPanasonicBody(state, body)
+        return PANASONIC_HDR.copyOf() to body
+    }
+
+    private fun fillPanasonicBody(state: AcState, body: IntArray) {
+        body[0] = 0x02; body[1] = 0x20; body[2] = 0xE0; body[3] = 0x04; body[4] = 0
         val modeNib = when (state.mode) {
             AcMode.AUTO -> 0x0; AcMode.DRY -> 0x2; AcMode.COOL -> 0x3; AcMode.HEAT -> 0x4; AcMode.FAN -> 0x6
         }
@@ -490,30 +566,35 @@ object StatefulAcEncoder {
         }
         body[8] = ((fanNib shl 4) or if (state.swing) 0xF else 0x0) and 0xFF
         body[9] = if (state.swingH) 0x0D else 0x00
-        body[11] = 0x06; body[12] = 0x60
+        body[10] = 0; body[11] = 0x06; body[12] = 0x60
         body[13] = (if (state.powerful) 0x20 else 0x00) or (if (state.quiet) 0x01 else 0x00)
-        body[15] = 0x80; body[17] = 0x06
+        body[14] = 0; body[15] = 0x80; body[16] = 0; body[17] = 0x06
         body[18] = sumChecksum(body, 18)
-        return hdr to body
     }
 
     private fun encodePanasonic(state: AcState): IntArray {
-        val (hdr, body) = buildPanasonicFrames(state)
-        val out = ArrayList<Int>(450)
-        appendPdmFrame(out, hdr, false, 3490, 1740, 415, 470, 1255)
-        out.add(415); out.add(10010)
-        appendPdmFrame(out, body, false, 3490, 1740, 415, 470, 1255)
-        out.add(415); out.add(10000)
-        return out.toIntArray()
+        val body = scratchBytes.get()!!
+        fillPanasonicBody(state, body)
+        val out = IntArray(440)
+        System.arraycopy(PANASONIC_HDR_PULSES, 0, out, 0, 132)
+        var p = writePdmFrameLsb(out, 132, body, 19, 3490, 1740, PANASONIC_LSB_NIB)
+        out[p++] = 415; out[p] = 10000
+        return out
     }
 
     internal fun buildAuxBytes(state: AcState): IntArray {
         val bytes = IntArray(13)
+        fillAuxBytes(state, bytes)
+        return bytes
+    }
+
+    private fun fillAuxBytes(state: AcState, bytes: IntArray) {
         bytes[0] = 0xC3
         val tempOffset = (state.tempC.coerceIn(16, 32) - 8) and 0x1F
         val vSwingBits = if (state.swing) 0x00 else 0x07
         bytes[1] = ((tempOffset shl 3) or vSwingBits) and 0xFF
         bytes[2] = if (state.swingH) 0x00 else 0xE0
+        bytes[3] = 0
         bytes[4] = when (state.fan) {
             AcFanSpeed.AUTO -> 0xA0
             AcFanSpeed.LOW -> 0x60
@@ -528,22 +609,30 @@ object StatefulAcEncoder {
             AcMode.HEAT -> 0x80
             AcMode.FAN -> 0xC0
         }
+        bytes[7] = 0; bytes[8] = 0
         bytes[9] = if (state.power) 0x20 else 0x00
+        bytes[10] = 0
         bytes[11] = if (state.power) 0x00 else 0x05
         bytes[12] = sumChecksum(bytes, 12)
-        return bytes
     }
 
     private fun encodeAux(state: AcState): IntArray {
-        val out = ArrayList<Int>(220)
-        appendPdmFrame(out, buildAuxBytes(state), false, 8979, 4525, 550, 550, 1693)
-        out.add(550); out.add(10000)
-        return out.toIntArray()
+        val buf = scratchBytes.get()!!
+        fillAuxBytes(state, buf)
+        val out = IntArray(212)
+        var p = writePdmFrameLsb(out, 0, buf, 13, 8979, 4525, AUX_LSB_NIB)
+        out[p++] = 550; out[p] = 10000
+        return out
     }
 
     internal fun buildMitsubishiBytes(state: AcState): IntArray {
         val bytes = IntArray(14)
-        bytes[0] = 0x23; bytes[1] = 0xCB; bytes[2] = 0x26; bytes[3] = 0x01
+        fillMitsubishiBytes(state, bytes)
+        return bytes
+    }
+
+    private fun fillMitsubishiBytes(state: AcState, bytes: IntArray) {
+        bytes[0] = 0x23; bytes[1] = 0xCB; bytes[2] = 0x26; bytes[3] = 0x01; bytes[4] = 0
         bytes[5] = if (state.power) 0x24 else 0x20
         bytes[6] = when (state.mode) {
             AcMode.HEAT -> 0x08; AcMode.DRY -> 0x10; AcMode.COOL -> 0x18; AcMode.AUTO -> 0x20; AcMode.FAN -> 0x38
@@ -554,20 +643,27 @@ object StatefulAcEncoder {
             AcFanSpeed.HIGH -> 0x03; AcFanSpeed.TURBO -> 0x05
         }
         bytes[8] = (fanBits or if (state.swing) 0x38 else 0x00) and 0xFF
+        bytes[9] = 0; bytes[10] = 0; bytes[11] = 0
         bytes[12] = 0x04
         bytes[13] = sumChecksum(bytes, 13)
-        return bytes
     }
 
     private fun encodeMitsubishi(state: AcState): IntArray {
-        val out = ArrayList<Int>(240)
-        appendPdmFrame(out, buildMitsubishiBytes(state), false, 3500, 1650, 490, 385, 1225)
-        out.add(490); out.add(10000)
-        return out.toIntArray()
+        val buf = scratchBytes.get()!!
+        fillMitsubishiBytes(state, buf)
+        val out = IntArray(228)
+        var p = writePdmFrameLsb(out, 0, buf, 14, 3500, 1650, MITSUBISHI_LSB_NIB)
+        out[p++] = 490; out[p] = 10000
+        return out
     }
 
     internal fun buildGreeBytes(state: AcState): IntArray {
         val bytes = IntArray(8)
+        fillGreeBytes(state, bytes)
+        return bytes
+    }
+
+    private fun fillGreeBytes(state: AcState, bytes: IntArray) {
         val modeBits = when (state.mode) {
             AcMode.AUTO -> 0x0; AcMode.COOL -> 0x1; AcMode.DRY -> 0x2; AcMode.FAN -> 0x3; AcMode.HEAT -> 0x4
         }
@@ -586,24 +682,26 @@ object StatefulAcEncoder {
         bytes[3] = 0x50
         bytes[4] = if (state.swing) 0x01 else 0x00
         bytes[5] = 0x40
+        bytes[6] = 0
         val chk = ((bytes[0] and 0xF) + (bytes[1] and 0xF) + (bytes[2] and 0xF) + (bytes[3] and 0xF) +
             (bytes[4] ushr 4) + (bytes[5] ushr 4) + (bytes[6] ushr 4) + 10) and 0xF
         bytes[7] = (chk shl 4) and 0xFF
-        return bytes
     }
 
     private fun encodeGree(state: AcState): IntArray {
-        val bytes = buildGreeBytes(state)
-        val out = ArrayList<Int>(150)
-        out.add(9000); out.add(4500)
-        appendBytesLsb(out, bytes, 0, 4, 630, 560, 1660)
-        appendBit(out, false, 630, 560, 1660)
-        appendBit(out, true, 630, 560, 1660)
-        appendBit(out, false, 630, 560, 1660)
-        out.add(630); out.add(20000)
-        appendBytesLsb(out, bytes, 4, 4, 630, 560, 1660)
-        out.add(630); out.add(10000)
-        return out.toIntArray()
+        val bytes = scratchBytes.get()!!
+        fillGreeBytes(state, bytes)
+        val out = IntArray(140)
+        var p = 0
+        out[p++] = 9000; out[p++] = 4500
+        p = writeBytesLsbTbl(out, p, bytes, 0, 4, GREE_LSB_NIB)
+        out[p++] = 630; out[p++] = 560
+        out[p++] = 630; out[p++] = 1660
+        out[p++] = 630; out[p++] = 560
+        out[p++] = 630; out[p++] = 20000
+        p = writeBytesLsbTbl(out, p, bytes, 4, 4, GREE_LSB_NIB)
+        out[p++] = 630; out[p] = 10000
+        return out
     }
 
     internal fun buildLgCode(state: AcState): Int {
@@ -617,24 +715,39 @@ object StatefulAcEncoder {
             AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0x4; AcFanSpeed.AUTO -> 0x5
         }
         val upper24 = (0x880 shl 12) or (modeNib shl 8) or (tempNib shl 4) or fanNib
-        var chk = 0
-        for (shift in 0 until 24 step 4) chk += (upper24 ushr shift) and 0xF
+        val chk = (upper24 and 0xF) +
+            ((upper24 ushr 4) and 0xF) +
+            ((upper24 ushr 8) and 0xF) +
+            ((upper24 ushr 12) and 0xF) +
+            ((upper24 ushr 16) and 0xF) +
+            ((upper24 ushr 20) and 0xF)
         return (upper24 shl 4) or (chk and 0xF)
     }
 
     private fun encodeLg(state: AcState): IntArray = lgPattern(buildLgCode(state))
 
     private fun lgPattern(code: Int): IntArray {
-        val out = ArrayList<Int>(64)
-        out.add(8450); out.add(4200)
-        for (bit in 27 downTo 0) appendBit(out, ((code ushr bit) and 1) == 1, 530, 540, 1565)
-        out.add(530); out.add(10000)
-        return out.toIntArray()
+        val out = IntArray(60)
+        val tbl = LG_MSB_NIB
+        out[0] = 8450; out[1] = 4200
+        System.arraycopy(tbl, ((code ushr 24) and 0xF) shl 3, out, 2, 8)
+        System.arraycopy(tbl, ((code ushr 20) and 0xF) shl 3, out, 10, 8)
+        System.arraycopy(tbl, ((code ushr 16) and 0xF) shl 3, out, 18, 8)
+        System.arraycopy(tbl, ((code ushr 12) and 0xF) shl 3, out, 26, 8)
+        System.arraycopy(tbl, ((code ushr 8) and 0xF) shl 3, out, 34, 8)
+        System.arraycopy(tbl, ((code ushr 4) and 0xF) shl 3, out, 42, 8)
+        System.arraycopy(tbl, (code and 0xF) shl 3, out, 50, 8)
+        out[58] = 530; out[59] = 10000
+        return out
     }
 
     internal fun buildSamsungSections(state: AcState): List<IntArray> {
-        val sec0 = applySamsungChecksum(intArrayOf(0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0xF0))
         val sec1 = IntArray(7)
+        fillSamsungSec1(state, sec1)
+        return listOf(SAMSUNG_SEC0.copyOf(), sec1)
+    }
+
+    private fun fillSamsungSec1(state: AcState, sec1: IntArray) {
         sec1[0] = 0x01; sec1[1] = 0x02
         sec1[2] = 0xA0
         sec1[3] = if (state.light) 0x71 else 0x61
@@ -648,15 +761,17 @@ object StatefulAcEncoder {
         }
         sec1[5] = ((modeNib shl 4) or fanNib) and 0xFF
         sec1[6] = if (state.power) 0xF0 else 0xC0
-        return listOf(sec0, applySamsungChecksum(sec1))
+        applySamsungChecksumInPlace(sec1, 7)
     }
 
-    internal fun applySamsungChecksum(section: IntArray): IntArray {
-        val out = section.copyOf()
+    internal fun applySamsungChecksum(section: IntArray): IntArray =
+        applySamsungChecksumInPlace(section.copyOf(), section.size)
+
+    private fun applySamsungChecksumInPlace(out: IntArray, len: Int): IntArray {
         out[1] = out[1] and 0x0F
         out[2] = out[2] and 0xF0
         var ones = 0
-        for (b in out) ones += Integer.bitCount(b and 0xFF)
+        for (i in 0 until len) ones += Integer.bitCount(out[i] and 0xFF)
         val chk = (0xFF - ones) and 0xFF
         out[1] = (out[1] and 0x0F) or ((chk and 0x0F) shl 4)
         out[2] = (out[2] and 0xF0) or ((chk ushr 4) and 0x0F)
@@ -664,18 +779,22 @@ object StatefulAcEncoder {
     }
 
     private fun encodeSamsung(state: AcState): IntArray {
-        val sections = buildSamsungSections(state)
-        val out = ArrayList<Int>(260)
-        out.add(600); out.add(17800)
-        sections.forEachIndexed { idx, sec ->
-            appendPdmFrame(out, sec, false, 3000, 8950, 510, 495, 1495)
-            out.add(510); out.add(if (idx < sections.lastIndex) 2970 else 10000)
-        }
-        return out.toIntArray()
+        val sec1 = scratchBytes.get()!!
+        fillSamsungSec1(state, sec1)
+        val out = IntArray(234)
+        System.arraycopy(SAMSUNG_SEC0_PULSES, 0, out, 0, 118)
+        var p = writePdmFrameLsb(out, 118, sec1, 7, 3000, 8950, SAMSUNG_LSB_NIB)
+        out[p++] = 510; out[p] = 10000
+        return out
     }
 
     internal fun buildToshibaBytes(state: AcState): IntArray {
         val bytes = IntArray(9)
+        fillToshibaBytes(state, bytes)
+        return bytes
+    }
+
+    private fun fillToshibaBytes(state: AcState, bytes: IntArray) {
         bytes[0] = 0xF2; bytes[1] = 0x0D; bytes[2] = 0x03; bytes[3] = 0xFC; bytes[4] = 0x01
         val tempNib = (state.tempC - 17).coerceIn(0, 13)
         bytes[5] = ((tempNib shl 4) or if (state.swing) 0x04 else 0x00) and 0xFF
@@ -687,22 +806,29 @@ object StatefulAcEncoder {
             AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0xC
         }
         bytes[6] = ((fanNib shl 4) or modeBits) and 0xFF
+        bytes[7] = 0
         bytes[8] = (bytes[4] xor bytes[5] xor bytes[6] xor bytes[7]) and 0xFF
-        return bytes
     }
 
     private fun encodeToshiba(state: AcState): IntArray {
-        val frame = buildToshibaBytes(state)
-        val out = ArrayList<Int>(310)
-        repeat(2) { rep ->
-            appendPdmFrame(out, frame, true, 4400, 4400, 540, 550, 1620)
-            out.add(540); out.add(if (rep == 0) 7400 else 10000)
-        }
-        return out.toIntArray()
+        val frame = scratchBytes.get()!!
+        fillToshibaBytes(state, frame)
+        val out = IntArray(296)
+        var p = writePdmFrameMsb(out, 0, frame, 9, 4400, 4400, TOSHIBA_MSB_NIB)
+        out[p++] = 540; out[p++] = 7400
+        System.arraycopy(out, 0, out, p, 146)
+        p += 146
+        out[p++] = 540; out[p] = 10000
+        return out
     }
 
     internal fun buildSharpBytes(state: AcState): IntArray {
         val bytes = IntArray(13)
+        fillSharpBytes(state, bytes)
+        return bytes
+    }
+
+    private fun fillSharpBytes(state: AcState, bytes: IntArray) {
         bytes[0] = 0xAA; bytes[1] = 0x5A; bytes[2] = 0xCF; bytes[3] = 0x10
         bytes[4] = (0xC0 or (state.tempC - 15).coerceIn(1, 15)) and 0xFF
         bytes[5] = if (state.power) 0x11 else 0x21
@@ -714,20 +840,22 @@ object StatefulAcEncoder {
             AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0x5
         }
         bytes[6] = ((fanNib shl 4) or modeNib) and 0xFF
+        bytes[7] = 0
         bytes[8] = if (state.swing) 0x0F else 0x00
-        bytes[9] = 0x80; bytes[11] = 0xE0; bytes[12] = 0x01
+        bytes[9] = 0x80; bytes[10] = 0; bytes[11] = 0xE0; bytes[12] = 0x01
         var x = 0
         for (i in 0 until 12) x = x xor bytes[i]
         x = x xor (bytes[12] and 0x0F)
         bytes[12] = ((((x ushr 4) xor (x and 0x0F)) and 0x0F) shl 4) or (bytes[12] and 0x0F)
-        return bytes
     }
 
     private fun encodeSharp(state: AcState): IntArray {
-        val out = ArrayList<Int>(220)
-        appendPdmFrame(out, buildSharpBytes(state), false, 3830, 1890, 465, 460, 1420)
-        out.add(465); out.add(10000)
-        return out.toIntArray()
+        val buf = scratchBytes.get()!!
+        fillSharpBytes(state, buf)
+        val out = IntArray(212)
+        var p = writePdmFrameLsb(out, 0, buf, 13, 3830, 1890, SHARP_LSB_NIB)
+        out[p++] = 465; out[p] = 10000
+        return out
     }
 
     fun matchClosestIrdbButton(signals: List<IrSignal>, state: AcState): IrSignal? {
@@ -778,42 +906,87 @@ object StatefulAcEncoder {
         return sum and 0xFF
     }
 
-    private fun appendPdmFrame(
-        out: MutableList<Int>,
-        bytes: IntArray,
-        msbFirst: Boolean,
-        hdrMark: Int,
-        hdrSpace: Int,
-        bitMark: Int,
-        zeroSpace: Int,
-        oneSpace: Int,
-    ) {
-        out.add(hdrMark); out.add(hdrSpace)
-        if (msbFirst) {
-            for (b in bytes) {
-                for (bit in 7 downTo 0) appendBit(out, ((b ushr bit) and 1) == 1, bitMark, zeroSpace, oneSpace)
-            }
-        } else {
-            appendBytesLsb(out, bytes, 0, bytes.size, bitMark, zeroSpace, oneSpace)
+    private fun buildLsbNibbleTable(bitMark: Int, zeroSpace: Int, oneSpace: Int): IntArray {
+        val t = IntArray(128)
+        for (nib in 0 until 16) {
+            val off = nib shl 3
+            t[off] = bitMark; t[off + 1] = if ((nib and 1) != 0) oneSpace else zeroSpace
+            t[off + 2] = bitMark; t[off + 3] = if ((nib and 2) != 0) oneSpace else zeroSpace
+            t[off + 4] = bitMark; t[off + 5] = if ((nib and 4) != 0) oneSpace else zeroSpace
+            t[off + 6] = bitMark; t[off + 7] = if ((nib and 8) != 0) oneSpace else zeroSpace
         }
+        return t
     }
 
-    private fun appendBytesLsb(
-        out: MutableList<Int>,
+    private fun buildMsbNibbleTable(bitMark: Int, zeroSpace: Int, oneSpace: Int): IntArray {
+        val t = IntArray(128)
+        for (nib in 0 until 16) {
+            val off = nib shl 3
+            t[off] = bitMark; t[off + 1] = if ((nib and 8) != 0) oneSpace else zeroSpace
+            t[off + 2] = bitMark; t[off + 3] = if ((nib and 4) != 0) oneSpace else zeroSpace
+            t[off + 4] = bitMark; t[off + 5] = if ((nib and 2) != 0) oneSpace else zeroSpace
+            t[off + 6] = bitMark; t[off + 7] = if ((nib and 1) != 0) oneSpace else zeroSpace
+        }
+        return t
+    }
+
+    private fun writeByteMsbTbl(out: IntArray, pos: Int, b: Int, tbl: IntArray): Int {
+        System.arraycopy(tbl, ((b ushr 4) and 0xF) shl 3, out, pos, 8)
+        System.arraycopy(tbl, (b and 0xF) shl 3, out, pos + 8, 8)
+        return pos + 16
+    }
+
+    private fun writePdmFrameMsb(
+        out: IntArray,
+        pos: Int,
+        bytes: IntArray,
+        length: Int,
+        hdrMark: Int,
+        hdrSpace: Int,
+        tbl: IntArray,
+    ): Int {
+        var p = pos
+        out[p++] = hdrMark
+        out[p++] = hdrSpace
+        for (i in 0 until length) {
+            val b = bytes[i]
+            System.arraycopy(tbl, ((b ushr 4) and 0xF) shl 3, out, p, 8)
+            System.arraycopy(tbl, (b and 0xF) shl 3, out, p + 8, 8)
+            p += 16
+        }
+        return p
+    }
+
+    private fun writePdmFrameLsb(
+        out: IntArray,
+        pos: Int,
+        bytes: IntArray,
+        length: Int,
+        hdrMark: Int,
+        hdrSpace: Int,
+        tbl: IntArray,
+    ): Int {
+        out[pos] = hdrMark
+        out[pos + 1] = hdrSpace
+        return writeBytesLsbTbl(out, pos + 2, bytes, 0, length, tbl)
+    }
+
+    private fun writeBytesLsbTbl(
+        out: IntArray,
+        pos: Int,
         bytes: IntArray,
         offset: Int,
         length: Int,
-        bitMark: Int,
-        zeroSpace: Int,
-        oneSpace: Int,
-    ) {
-        for (i in offset until offset + length) {
+        tbl: IntArray,
+    ): Int {
+        var p = pos
+        val end = offset + length
+        for (i in offset until end) {
             val b = bytes[i]
-            for (bit in 0 until 8) appendBit(out, ((b ushr bit) and 1) == 1, bitMark, zeroSpace, oneSpace)
+            System.arraycopy(tbl, (b and 0xF) shl 3, out, p, 8)
+            System.arraycopy(tbl, ((b ushr 4) and 0xF) shl 3, out, p + 8, 8)
+            p += 16
         }
-    }
-
-    private fun appendBit(out: MutableList<Int>, isOne: Boolean, bitMark: Int, zeroSpace: Int, oneSpace: Int) {
-        out.add(bitMark); out.add(if (isOne) oneSpace else zeroSpace)
+        return p
     }
 }

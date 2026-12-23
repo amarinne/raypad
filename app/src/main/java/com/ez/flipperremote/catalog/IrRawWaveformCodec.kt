@@ -23,32 +23,66 @@ internal object IrRawWaveformCodec {
     ): Int {
         if (a.enc != b.enc) return 0
 
-        val maxBitDiff = max(2, (max(a.bitCount, b.bitCount) * 0.12).roundToInt())
-        if (abs(a.bitCount - b.bitCount) > maxBitDiff) return 0
+        val maxBits = if (a.bitCount >= b.bitCount) a.bitCount else b.bitCount
+        val bitDiff = if (a.bitCount >= b.bitCount) a.bitCount - b.bitCount else b.bitCount - a.bitCount
+        val maxBitDiff = max(2, (maxBits * 12 + 50) / 100)
+        if (bitDiff > maxBitDiff) return 0
 
         if ((a.hdrMark100 == 0) != (b.hdrMark100 == 0)) return 0
         if ((a.hdrSpace100 == 0) != (b.hdrSpace100 == 0)) return 0
-        if (a.hdrMark100 > 0 && !withinTolerance(a.hdrMark100, b.hdrMark100, 0.25, 3)) return 0
-        if (a.hdrSpace100 > 0 && !withinTolerance(a.hdrSpace100, b.hdrSpace100, 0.28, 3)) return 0
+        if (a.hdrMark100 > 0 && !withinToleranceQuarter(a.hdrMark100, b.hdrMark100, 3)) return 0
+        if (a.hdrSpace100 > 0 && !withinTolerancePct(a.hdrSpace100, b.hdrSpace100, 28, 3)) return 0
 
-        if (!withinTolerance(a.short100, b.short100, 0.35, 2)) return 0
-        if (!withinTolerance(a.long100, b.long100, 0.35, 3)) return 0
+        if (!withinTolerancePct(a.short100, b.short100, 35, 2)) return 0
+        if (!withinTolerancePct(a.long100, b.long100, 35, 3)) return 0
 
-        val totalBits = min(a.bitCount, min(b.bitCount, min(a.bitsHex.length, b.bitsHex.length) * 4))
+        val minBits = if (a.bitCount <= b.bitCount) a.bitCount else b.bitCount
+        val minHexLen = if (a.bitsHex.length <= b.bitsHex.length) a.bitsHex.length else b.bitsHex.length
+        val totalBits = min(minBits, minHexLen shl 2)
         if (totalBits < 8) return 30
 
-        val fullSim = hexBitSimilarity(a.bitsHex, b.bitsHex, totalBits)
+        val fastPacked = a.packedNibbles >= 0 && b.packedNibbles >= 0
+        val fullSim = if (fastPacked) {
+            fastBitSimilarity64(a.bits64, b.bits64, totalBits)
+        } else {
+            hexBitSimilarity(a.bitsHex, b.bitsHex, totalBits)
+        }
         if (fullSim >= 0.92f) return 96
         if (fullSim >= 0.85f) return 84
 
         if (allowHeaderPrefixMatch) {
             val prefixBits = if (totalBits <= 16) min(totalBits, 6) else min(totalBits, 24)
-            val prefixSim = hexBitSimilarity(a.bitsHex, b.bitsHex, prefixBits)
+            val prefixSim = if (fastPacked) {
+                fastBitSimilarity64(a.bits64, b.bits64, prefixBits)
+            } else {
+                hexBitSimilarity(a.bitsHex, b.bitsHex, prefixBits)
+            }
             if (prefixSim >= 0.88f) return 68
             if (prefixSim >= 0.78f && a.hdrMark100 > 0) return 52
         }
 
-        return if (min(a.bitCount, b.bitCount) >= 40 && a.hdrMark100 > 0 && abs(a.bitCount - b.bitCount) <= 2) 48 else 0
+        return if (minBits >= 40 && a.hdrMark100 > 0 && bitDiff <= 2) 48 else 0
+    }
+
+    private fun fastBitSimilarity64(bitsA: Long, bitsB: Long, bitCount: Int): Float {
+        val xor = bitsA xor bitsB
+        val masked = if (bitCount >= 64) xor else xor ushr (64 - bitCount)
+        val same = bitCount - java.lang.Long.bitCount(masked)
+        return same.toFloat() / bitCount.toFloat()
+    }
+
+    private fun withinToleranceQuarter(a: Int, b: Int, minAbs: Int): Boolean {
+        val diff = if (a >= b) a - b else b - a
+        if (diff <= minAbs) return true
+        val m = if (a >= b) a else b
+        return (diff shl 2) <= m
+    }
+
+    private fun withinTolerancePct(a: Int, b: Int, pct: Int, minAbs: Int): Boolean {
+        val diff = if (a >= b) a - b else b - a
+        if (diff <= minAbs) return true
+        val m = if (a >= b) a else b
+        return diff * 100 <= m * pct
     }
 
     fun hexBitSimilarity(hexA: String, hexB: String, bitCount: Int): Float {
@@ -171,39 +205,53 @@ internal object IrRawWaveformCodec {
         val hdrS = if (hasHeader) (frame[1] / 100.0).roundToInt() else 0
         val bodyStart = if (hasHeader) 2 else 0
 
-        val marks = ArrayList<Int>(frame.size / 2)
-        val spaces = ArrayList<Int>(frame.size / 2)
+        val halfCap = (frame.size - bodyStart + 1) / 2
+        val marks = IntArray(halfCap)
+        val spaces = IntArray(halfCap)
+        var markCount = 0
+        var spaceCount = 0
         var i = bodyStart
         while (i + 1 < frame.size) {
             val mk = frame[i]
             val sp = frame[i + 1]
             if (i + 2 >= frame.size && sp >= 4000) {
-                marks.add(mk)
+                marks[markCount++] = mk
                 if (!hasHeader) {
-                    spaces.add(sp)
+                    spaces[spaceCount++] = sp
                 }
                 break
             }
-            marks.add(mk)
-            spaces.add(sp)
+            marks[markCount++] = mk
+            spaces[spaceCount++] = sp
             i += 2
         }
         if (i == frame.size - 1) {
-            marks.add(frame[i])
+            marks[markCount++] = frame[i]
         }
-        if (marks.size < 8) return null
+        if (markCount < 8) return null
 
-        val nonGapSpaces = if (spaces.size > 1 && spaces.last() >= 3500) spaces.dropLast(1) else spaces
-        if (nonGapSpaces.isEmpty()) return null
+        val nonGapSpaceCount = if (spaceCount > 1 && spaces[spaceCount - 1] >= 3500) spaceCount - 1 else spaceCount
+        if (nonGapSpaceCount <= 0) return null
 
-        val mMin = marks.min()
-        val mMax = marks.max()
-        val sMin = nonGapSpaces.min()
-        val sMax = nonGapSpaces.max()
+        var mMin = marks[0]
+        var mMax = mMin
+        for (k in 1 until markCount) {
+            val v = marks[k]
+            if (v < mMin) mMin = v
+            if (v > mMax) mMax = v
+        }
+        var sMin = spaces[0]
+        var sMax = sMin
+        for (k in 1 until nonGapSpaceCount) {
+            val v = spaces[k]
+            if (v < sMin) sMin = v
+            if (v > sMax) sMax = v
+        }
         val mRatio = mMax.toDouble() / max(1, mMin)
         val sRatio = sMax.toDouble() / max(1, sMin)
 
-        val bits = ArrayList<Int>(marks.size)
+        val bits = IntArray(max(markCount, spaceCount))
+        var bitCount = 0
         val enc: Char
         val shortQ: Int
         val longQ: Int
@@ -212,16 +260,17 @@ internal object IrRawWaveformCodec {
             mRatio >= 1.8 && sRatio >= 1.8 && !hasHeader -> {
                 enc = 'B'
                 val mMid = (mMin + mMax) / 2.0
-                for (mk in marks) bits.add(if (mk > mMid) 1 else 0)
+                for (k in 0 until markCount) bits[bitCount++] = if (marks[k] > mMid) 1 else 0
                 shortQ = (min(mMin, sMin) / 100.0).roundToInt()
                 longQ = (max(mMax, sMax) / 100.0).roundToInt()
             }
             sRatio >= 1.65 -> {
                 enc = 'S'
                 val sMid = (sMin + sMax) / 2.0
-                for (sp in spaces) {
+                for (k in 0 until spaceCount) {
+                    val sp = spaces[k]
                     if (sp >= 4500) break
-                    bits.add(if (sp > sMid) 1 else 0)
+                    bits[bitCount++] = if (sp > sMid) 1 else 0
                 }
                 shortQ = (sMin / 100.0).roundToInt()
                 longQ = (sMax / 100.0).roundToInt()
@@ -229,24 +278,25 @@ internal object IrRawWaveformCodec {
             mRatio >= 1.65 -> {
                 enc = 'M'
                 val mMid = (mMin + mMax) / 2.0
-                for (mk in marks) bits.add(if (mk > mMid) 1 else 0)
+                for (k in 0 until markCount) bits[bitCount++] = if (marks[k] > mMid) 1 else 0
                 shortQ = (mMin / 100.0).roundToInt()
                 longQ = (mMax / 100.0).roundToInt()
             }
             else -> {
                 enc = 'S'
                 val sMid = (sMin + sMax) / 2.0
-                for (sp in spaces) {
+                for (k in 0 until spaceCount) {
+                    val sp = spaces[k]
                     if (sp >= 4500) break
-                    bits.add(if (sp > sMid) 1 else 0)
+                    bits[bitCount++] = if (sp > sMid) 1 else 0
                 }
                 shortQ = (sMin / 100.0).roundToInt()
                 longQ = (sMax / 100.0).roundToInt()
             }
         }
 
-        if (bits.size < 8) return null
-        val prefixLen = min(bits.size, 64)
+        if (bitCount < 8) return null
+        val prefixLen = min(bitCount, 64)
         val hex = CharArray((prefixLen + 3) / 4)
         var outIdx = 0
         var idx = 0
@@ -258,7 +308,7 @@ internal object IrRawWaveformCodec {
             hex[outIdx++] = HEX_UPPER[nib]
             idx += 4
         }
-        return RawWaveformSignature(enc, bits.size, hdrM, hdrS, shortQ, longQ, String(hex, 0, outIdx))
+        return RawWaveformSignature(enc, bitCount, hdrM, hdrS, shortQ, longQ, String(hex, 0, outIdx))
     }
 
     fun parseTimings(data: String): IntArray {
@@ -355,12 +405,6 @@ internal object IrRawWaveformCodec {
         return frames.firstOrNull { it.size >= max(16, (maxLen * 0.8).roundToInt()) } ?: frames.maxBy { it.size }
     }
 
-    private fun withinTolerance(a: Int, b: Int, ratio: Double, minAbs: Int): Boolean {
-        val diff = abs(a - b)
-        val limit = max(minAbs.toDouble(), max(a, b) * ratio)
-        return diff <= limit
-    }
-
     private fun parseHexByteTokens(raw: String, dst: IntArray): Int {
         val len = raw.length
         val maxOut = dst.size
@@ -388,10 +432,8 @@ internal object IrRawWaveformCodec {
         return outCount
     }
 
-    private fun hexVal(c: Char): Int = when (c) {
-        in '0'..'9' -> c - '0'
-        in 'A'..'F' -> c - 'A' + 10
-        in 'a'..'f' -> c - 'a' + 10
-        else -> -1
+    private fun hexVal(c: Char): Int {
+        val code = c.code
+        return if (code < 128) ParsedCommandKey.HEX_VAL[code].toInt() else -1
     }
 }
