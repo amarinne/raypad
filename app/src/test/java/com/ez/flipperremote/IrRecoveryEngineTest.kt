@@ -34,6 +34,10 @@ class IrRecoveryEngineTest {
             assertTrue("Expected valid encoding for ${proto.flipperName}", encoded is IrEncodeResult.Success)
         }
 
+        // NECext files hold the raw 16-bit command, which on real remotes is the code plus its inverse.
+        val necExt = IrRecoveryEngine.buildScanSignal(IrScanProtocol.NEC_EXT, "04 FB", 0x08) as IrSignal.Parsed
+        assertEquals("08 F7 00 00", necExt.command)
+
         // Verify FanPWM12 raw round-trips through primary protocol/prefix and fingerprint extraction
         val fanSig = IrRecoveryEngine.buildFanPwm12Signal(0x36, 0x02, "Speed")
         val extracted = IrRecoveryEngine.extractPrimaryProtocolAndAddress(listOf(fanSig))

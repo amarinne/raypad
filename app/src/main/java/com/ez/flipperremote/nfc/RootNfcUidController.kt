@@ -23,6 +23,8 @@ private const val NXP_CONFIG_STATE_CACHE = "/data/vendor/nfc/libnfc-nxpConfigSta
 private const val MARKER_BOOT_COUNT_PREFIX = "boot_count="
 private const val MARKER_BOOT_ID_PREFIX = "boot_id="
 private const val MAX_UMOUNT_ITERATIONS = 5
+/** Exit codes of a script ended by a signal, which skips its own rollback trap. */
+private val SIGNAL_EXIT_CODES = 129..192
 internal const val MOUNT_STARTED_SENTINEL = "__FLIPPER_MOUNT_STARTED__"
 
 class RootNfcUidController private constructor(
@@ -82,14 +84,9 @@ class RootNfcUidController private constructor(
             updateCache(active = false, card = null)
             return false
         }
-        val parsed = runCatching { parseMarker(markerFile.readText()) }.getOrNull() ?: run {
-            updateCache(active = false, card = null)
-            return false
-        }
-        if (parsed.targets.isEmpty()) {
-            updateCache(active = false, card = null)
-            return false
-        }
+        // A damaged marker still means a mount may be live, so keep offering rollback until it is verified or expires.
+        val parsed = runCatching { parseMarker(markerFile.readText()) }
+            .getOrDefault(ParsedMarker(targets = emptyList(), bootCount = null))
         val currentBootCount = bootCountProvider()
         if (currentBootCount != null && parsed.bootCount != null && parsed.bootCount != currentBootCount) {
             clearLocalStateFiles()
@@ -188,24 +185,39 @@ class RootNfcUidController private constructor(
             val newMarkerText = encodeMarker(mountedTargets.toList(), bootCountProvider(), bootIdProvider())
             val newActiveCardText = encodeActiveOverrideCard(newPersistedCard)
 
+            // Record the override before mounting: if the app dies or the script is cancelled mid-way,
+            // the next launch still knows that the stock config must be restored.
+            val prevCard = cachedActiveCard
+            val prevMarkerText = if (hadActiveOverride) runCatching { markerFile.readText() }.getOrNull() else null
+            val prevActiveCardText = if (hadActiveOverride) runCatching { activeCardFile.readText() }.getOrNull() else null
+            runCatching {
+                replaceFileText(activeCardFile, newActiveCardText)
+                replaceFileText(markerFile, newMarkerText)
+            }.onFailure { err ->
+                if (hadActiveOverride) {
+                    restoreActiveCardText(prevActiveCardText)
+                } else {
+                    clearLocalStateFiles()
+                }
+                return@withLock Result.failure(IllegalStateException("Could not save NFC rollback state", err))
+            }
+            updateCache(active = true, card = newPersistedCard)
+
             runRootScript(script).fold(
                 onSuccess = {
-                    markerFile.writeText(newMarkerText)
-                    activeCardFile.writeText(newActiveCardText)
-                    updateCache(active = true, card = newPersistedCard)
                     runCatching { Log.i(TAG, "Applied ${card.uidHex} to $nxpTargetPath") }
                     Result.success(nxpTargetPath)
                 },
                 onFailure = { err ->
-                    if (shouldRetainMarkerOnFailure(err)) {
-                        // A bind-mount may already be live; persist marker so restoreStockConfig can unmount it.
-                        runCatching { markerFile.writeText(newMarkerText) }
-                        runCatching { activeCardFile.writeText(newActiveCardText) }
-                        updateCache(active = true, card = newPersistedCard)
-                    } else if (!hadActiveOverride) {
-                        runCatching { stockNxpFile.delete() }
-                        runCatching { stockNciFile.delete() }
-                        updateCache(active = false, card = null)
+                    // When a bind-mount may be live, the marker stays so restoreStockConfig can unmount it.
+                    if (!shouldRetainMarkerOnFailure(err)) {
+                        if (hadActiveOverride) {
+                            prevMarkerText?.let { runCatching { replaceFileText(markerFile, it) } }
+                            restoreActiveCardText(prevActiveCardText)
+                            updateCache(active = true, card = prevCard)
+                        } else {
+                            clearLocalStateFiles()
+                        }
                     }
                     Result.failure(err)
                 },
@@ -252,6 +264,17 @@ class RootNfcUidController private constructor(
             stockCache.writeText(stockText)
             stockText
         }
+    }
+
+    /** Replaces [target] by rename, so a killed process never leaves a half-written file. */
+    private fun replaceFileText(target: File, text: String) {
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(target)) throw java.io.IOException("Could not replace ${target.name}")
+    }
+
+    private fun restoreActiveCardText(previous: String?) {
+        runCatching { if (previous != null) replaceFileText(activeCardFile, previous) else activeCardFile.delete() }
     }
 
     private fun clearLocalStateFiles() {
@@ -686,12 +709,9 @@ class RootNfcUidController private constructor(
                     if (cancellableJob?.isCancelled == true) {
                         throw CancellationException("Root command cancelled")
                     }
-                    val out = outBuf.toString()
                     val ex = if (trackMountSentinel) {
-                        RootCommandException(
-                            message = timeoutMessage,
-                            mountStarted = out.contains(MOUNT_STARTED_SENTINEL),
-                        )
+                        // Killing the su client does not stop the root shell, so the mount can still happen.
+                        RootCommandException(message = timeoutMessage, mountStarted = true)
                     } else {
                         IllegalStateException(timeoutMessage)
                     }
@@ -702,13 +722,14 @@ class RootNfcUidController private constructor(
                     throw CancellationException("Root command cancelled")
                 }
                 val rawOutput = outBuf.toString()
-                val mountStarted = trackMountSentinel && rawOutput.contains(MOUNT_STARTED_SENTINEL)
+                val code = started.exitValue()
+                val mountStarted = trackMountSentinel &&
+                    (rawOutput.contains(MOUNT_STARTED_SENTINEL) || code in SIGNAL_EXIT_CODES)
                 val output = if (trackMountSentinel) {
                     rawOutput.replace(MOUNT_STARTED_SENTINEL, "").trim()
                 } else {
                     rawOutput.trim()
                 }
-                val code = started.exitValue()
                 if (code != 0) {
                     val msg = formatRootFailure(failurePrefix, output, code)
                     val ex = if (trackMountSentinel) {

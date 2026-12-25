@@ -5,7 +5,6 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,6 +61,8 @@ import com.ez.flipperremote.ui.SectionHeading
 import com.ez.flipperremote.ui.SegmentedRowSurface
 import com.ez.flipperremote.ui.formatRemoteKeyLabel
 import com.ez.flipperremote.ui.theme.FlipperRemoteTheme
+import com.ez.flipperremote.ui.theme.applyEdgeToEdgeTheme
+import com.ez.flipperremote.ui.theme.isSystemDarkConfiguration
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -69,7 +71,10 @@ class RemotePadWidgetConfigActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        val app = application as FlipperRemoteApp
+        applyEdgeToEdgeTheme(
+            darkTheme = app.themePreferences.mode.value.resolveDarkTheme(isSystemDarkConfiguration()),
+        )
         setResult(RESULT_CANCELED)
 
         appWidgetId = intent?.extras?.getInt(
@@ -82,7 +87,6 @@ class RemotePadWidgetConfigActivity : ComponentActivity() {
             return
         }
 
-        val app = application as FlipperRemoteApp
         val isExplicitReconfigure =
             intent?.getBooleanExtra(RemotePadWidgetProvider.EXTRA_EXPLICIT_RECONFIGURE, false) == true
         val savedConfig = RemotePadWidgetStore.load(this, appWidgetId)
@@ -125,7 +129,8 @@ class RemotePadWidgetConfigActivity : ComponentActivity() {
         val existingConfig = savedConfig ?: resolvedPending
 
         setContent {
-            FlipperRemoteTheme {
+            val themeMode by app.themePreferences.mode.collectAsState()
+            FlipperRemoteTheme(themeMode = themeMode) {
                 RemotePadConfigScreen(
                     app = app,
                     existingConfig = existingConfig,

@@ -1,6 +1,13 @@
 package com.ez.flipperremote.ui.theme
 
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.Configuration
+import android.graphics.Color as AndroidColor
 import android.os.Build
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -8,15 +15,62 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.Locale
+
+private val DefaultDarkScrim = (0x80 shl 24) or 0x1B1B1B
+
+enum class AppThemeMode(val label: String) {
+    SYSTEM("System"),
+    LIGHT("Light"),
+    DARK("Dark"),
+    ;
+
+    fun resolveDarkTheme(systemDarkTheme: Boolean): Boolean = when (this) {
+        SYSTEM -> systemDarkTheme
+        LIGHT -> false
+        DARK -> true
+    }
+
+    companion object {
+        fun fromStored(raw: String?): AppThemeMode = when (raw?.trim()?.uppercase(Locale.ROOT)) {
+            LIGHT.name -> LIGHT
+            DARK.name -> DARK
+            else -> SYSTEM
+        }
+    }
+}
+
+class AppThemePreferences(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val _mode = MutableStateFlow(AppThemeMode.fromStored(prefs.getString(KEY_THEME_MODE, null)))
+    val mode: StateFlow<AppThemeMode> = _mode.asStateFlow()
+
+    fun setMode(mode: AppThemeMode) {
+        if (_mode.value == mode) return
+        _mode.value = mode
+        prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
+    }
+
+    companion object {
+        const val PREFS_NAME = "flipper_remote_ui_prefs"
+        const val KEY_THEME_MODE = "app_theme_mode"
+    }
+}
 
 private val FlipperOrange = Color(0xFFFF8200)
 private val FlipperOrangeDark = Color(0xFFFFA547)
-private val FlipperTeal = Color(0xFF008F80)
+private val FlipperTeal = Color(0xFF007064)
 private val FlipperTealLight = Color(0xFF4DD6C5)
 
-private val LightColors = lightColorScheme(
+internal val LightColors = lightColorScheme(
     primary = FlipperOrange,
     onPrimary = Color.White,
     primaryContainer = Color(0xFFFFE1C2),
@@ -68,20 +122,52 @@ private val DarkColors = darkColorScheme(
     outlineVariant = Color(0xFF262E3A),
 )
 
+fun Context.isSystemDarkConfiguration(): Boolean =
+    (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+fun ComponentActivity.applyEdgeToEdgeTheme(
+    darkTheme: Boolean,
+    backgroundColor: Int = (if (darkTheme) DarkColors else LightColors).background.toArgb(),
+) {
+    val barStyle = if (darkTheme) {
+        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+    } else {
+        SystemBarStyle.light(AndroidColor.TRANSPARENT, DefaultDarkScrim)
+    }
+    enableEdgeToEdge(
+        statusBarStyle = barStyle,
+        navigationBarStyle = barStyle,
+    )
+    window?.decorView?.setBackgroundColor(backgroundColor)
+}
+
+private tailrec fun Context.findComponentActivity(): ComponentActivity? = when (this) {
+    is ComponentActivity -> this
+    is ContextWrapper -> baseContext.findComponentActivity()
+    else -> null
+}
+
 @Composable
 fun FlipperRemoteTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    darkTheme: Boolean = themeMode.resolveDarkTheme(isSystemInDarkTheme()),
     dynamicColor: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    val ctx = LocalContext.current
     val colorScheme = when {
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val ctx = LocalContext.current
             if (darkTheme) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
         }
 
         darkTheme -> DarkColors
         else -> LightColors
+    }
+    val activity = remember(ctx) { ctx.findComponentActivity() }
+    val backgroundArgb = colorScheme.background.toArgb()
+    DisposableEffect(activity, darkTheme, backgroundArgb) {
+        activity?.applyEdgeToEdgeTheme(darkTheme = darkTheme, backgroundColor = backgroundArgb)
+        onDispose {}
     }
     MaterialTheme(
         colorScheme = colorScheme,

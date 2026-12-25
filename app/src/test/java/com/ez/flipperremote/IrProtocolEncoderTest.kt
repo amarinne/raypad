@@ -83,8 +83,8 @@ class IrProtocolEncoderTest {
     }
 
     @Test
-    fun rcaEncodesMsbFirstAt56KhzAndSamsung32RepeatsFullFrame() {
-        val rca = IrSignal.Parsed("Power", "RCA", "0A 00 00 00", "81 00 00 00")
+    fun rcaSendsFlipperFieldsLsbFirstAt56KhzAndSamsung32RepeatsFullFrame() {
+        val rca = IrSignal.Parsed("Power", "RCA", "0F 00 00 00", "54 00 00 00")
         val rcaBurst = (IrProtocolEncoder.encode(rca) as IrEncodeResult.Success).burst
         assertEquals(56_000, rcaBurst.frequencyHz)
         // Extract 24 bit spaces starting at index 3 (after 4000, 4000 preamble and first 500 mark)
@@ -92,13 +92,8 @@ class IrProtocolEncoderTest {
             val space = rcaBurst.patternUs[2 + bitIdx * 2 + 1]
             if (space == 2_000) 1 else 0
         }
-        // 4-bit addr 0xA (1010), 8-bit cmd 0x81 (10000001), ~addr 0x5 (0101), ~cmd 0x7E (01111110)
-        val expectedBits = listOf(
-            1, 0, 1, 0,
-            1, 0, 0, 0, 0, 0, 0, 1,
-            0, 1, 0, 1,
-            0, 1, 1, 1, 1, 1, 1, 0,
-        )
+        // Every RCA TV in Flipper-IRDB stores Power as 0F/54. On air that is the documented RCA code F2A0D5.
+        val expectedBits = "F2A0D5".flatMap { d -> d.digitToInt(16).let { v -> (3 downTo 0).map { (v shr it) and 1 } } }
         assertEquals(expectedBits, decodedBits)
 
         val samsung = IrSignal.Parsed("Power", "Samsung32", "07 00 00 00", "02 00 00 00")
@@ -111,12 +106,44 @@ class IrProtocolEncoderTest {
     }
 
     @Test
+    fun parsesMalformedFilesWithoutLosingValidSignalsOrRescanning() {
+        val messy = "\uFEFFFiletype: IR signals file\r\nno colon here\r\n: no key\r\n# name: comment\r\n" +
+            "name: A:B\r\ntype: RAW\r\nfrequency: 38000\r\ndata: 9000 4500\r\ntrailing junk\r\n" +
+            "name: Last\r\n type : parsed\r\nprotocol: NEC\r\naddress: 04 00 00 00\r\ncommand: 08 00 00 00\r\nno colon at end"
+        assertEquals(
+            listOf(
+                IrSignal.Raw("A:B", "38000", "0.330000", "9000 4500"),
+                IrSignal.Parsed("Last", "NEC", "04 00 00 00", "08 00 00 00"),
+            ),
+            IrFileCodec.parse(messy),
+        )
+
+        // Rescanning to the far colon from each of these lines would read about 10^11 characters.
+        val junk = "x\n".repeat(400_000)
+        val start = System.nanoTime()
+        assertEquals(1, IrFileCodec.parse(junk + "name: P\ntype: raw\nfrequency: 38000\ndata: 1 2").size)
+        assertTrue("Parsing must stay linear", System.nanoTime() - start < 2_000_000_000L)
+    }
+
+    @Test
     fun encodeRawCapsPulseAndTotalDurationAndSerializeSanitizesNewlines() {
         val hugePulse = IrProtocolEncoder.encodeRaw(38_000, "150000 500")
         assertTrue("Single pulse >100ms must be rejected", hugePulse is IrEncodeResult.InvalidSignal)
 
-        val hugeTotal = IrProtocolEncoder.encodeRaw(38_000, List(45) { "50000" }.joinToString(" "))
-        assertTrue("Total burst >2s must be rejected", hugeTotal is IrEncodeResult.InvalidSignal)
+        val hugeTotal = IrProtocolEncoder.encodeRaw(38_000, List(5_000) { "500" }.joinToString(" "))
+        assertTrue("A >2s burst without a frame gap must be rejected", hugeTotal is IrEncodeResult.InvalidSignal)
+
+        // 5 frames of 500 ms: only the 3 whole frames that fit under 2 s are kept.
+        val frame = "9000 4500 " + List(76) { "500" }.joinToString(" ") + " 560 447940"
+        val trimmed = IrProtocolEncoder.encodeRaw(38_000, List(5) { frame }.joinToString(" ")) as IrEncodeResult.Success
+        val frameSize = frame.split(" ").size
+        assertEquals(0, trimmed.burst.patternUs.size % frameSize)
+        assertTrue(trimmed.burst.patternUs.sum() <= 2_000_000)
+        assertEquals(447_940, trimmed.burst.patternUs.last())
+        assertTrue(IrProtocolEncoder.encodeRaw(38_000, "$frame ".repeat(5) + "bad") is IrEncodeResult.InvalidSignal)
+
+        val longGap = IrProtocolEncoder.encodeRaw(38_000, "9000 4500 560 130000 9000 2250 560")
+        assertTrue("Gaps over 100ms between frames are valid", longGap is IrEncodeResult.Success)
 
         val serialized = IrFileCodec.serialize(
             signals = listOf(IrSignal.Parsed("Power\nfake: bad\r\n", "NEC", "04 00 00 00", "08 00 00 00")),

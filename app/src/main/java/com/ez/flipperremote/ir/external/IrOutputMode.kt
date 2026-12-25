@@ -63,18 +63,39 @@ data class IrTransportStatus(
      */
     val hasAnyReady: Boolean get() = resolvedMode != null || !isLoaded
 
+    /**
+     * True when the currently resolved IR output is a connected USB device awaiting Android
+     * USB host permission before it can transmit.
+     */
+    val needsUsbPermissionForActive: Boolean
+        get() = when (resolvedMode) {
+            IrOutputMode.FLIPPER_USB -> flipperUsbName != null && !flipperUsbHasPermission
+            IrOutputMode.USB_DONGLE -> usbDongleName != null && !usbDongleHasPermission
+            else -> false
+        }
+
+    /**
+     * True only after the initial probe completes and the resolved output can transmit now
+     * without pending USB host permission.
+     */
+    val isActiveReady: Boolean
+        get() = isLoaded && resolvedMode != null && !needsUsbPermissionForActive
+
     val activeSummary: String
         get() {
             if (!isLoaded) return "Checking"
             return when (selectedMode) {
-            IrOutputMode.AUTO -> when (resolvedMode) {
-                IrOutputMode.BUILT_IN -> "Auto · Phone IR"
-                IrOutputMode.FLIPPER_BLE -> "Auto · ${flipperBleName ?: "Flipper Bluetooth"}"
-                IrOutputMode.FLIPPER_USB -> "Auto · ${flipperUsbName ?: "Flipper USB"}"
-                IrOutputMode.USB_DONGLE -> "Auto · ${usbDongleName ?: "USB-C IR"}"
-                IrOutputMode.WIFI_HUB -> "Auto · ${wifiHub.type.label} (${wifiHub.host})"
-                IrOutputMode.AUDIO_JACK -> "Auto · Audio IR"
-                IrOutputMode.AUTO, null -> "Auto · No IR output"
+            IrOutputMode.AUTO -> when {
+                needsUsbPermissionForActive -> "Auto · Permission needed"
+                else -> when (resolvedMode) {
+                    IrOutputMode.BUILT_IN -> "Auto · Phone IR"
+                    IrOutputMode.FLIPPER_BLE -> "Auto · ${flipperBleName ?: "Flipper Bluetooth"}"
+                    IrOutputMode.FLIPPER_USB -> "Auto · ${flipperUsbName ?: "Flipper USB"}"
+                    IrOutputMode.USB_DONGLE -> "Auto · ${usbDongleName ?: "USB-C IR"}"
+                    IrOutputMode.WIFI_HUB -> "Auto · ${wifiHub.type.label} (${wifiHub.host})"
+                    IrOutputMode.AUDIO_JACK -> "Auto · Audio IR"
+                    IrOutputMode.AUTO, null -> "Auto · No IR output"
+                }
             }
 
             IrOutputMode.BUILT_IN -> if (builtInAvailable) "Phone IR" else "Phone IR unavailable"
@@ -83,8 +104,16 @@ data class IrTransportStatus(
                 !bluetoothEnabled -> "Turn on Bluetooth"
                 else -> "Pair Flipper in Bluetooth"
             }
-            IrOutputMode.FLIPPER_USB -> flipperUsbName ?: "Flipper USB not connected"
-            IrOutputMode.USB_DONGLE -> usbDongleName ?: "USB-C IR not connected"
+            IrOutputMode.FLIPPER_USB -> when {
+                flipperUsbName == null -> "Flipper USB not connected"
+                !flipperUsbHasPermission -> "USB permission needed"
+                else -> flipperUsbName
+            }
+            IrOutputMode.USB_DONGLE -> when {
+                usbDongleName == null -> "USB-C IR not connected"
+                !usbDongleHasPermission -> "USB permission needed"
+                else -> usbDongleName
+            }
             IrOutputMode.WIFI_HUB -> if (wifiHub.isConfigured) "${wifiHub.type.label} · ${wifiHub.host}" else "Enter hub IP"
             IrOutputMode.AUDIO_JACK -> if (wiredAudioReady) "Audio IR · Wired output" else "Audio IR · Plug in dongle"
             }
@@ -96,6 +125,16 @@ data class IrTransportStatus(
         IrOutputMode.FLIPPER_BLE -> flipperBleAddress != null
         IrOutputMode.FLIPPER_USB -> flipperUsbName != null
         IrOutputMode.USB_DONGLE -> usbDongleName != null
+        IrOutputMode.WIFI_HUB -> wifiHub.isConfigured
+        IrOutputMode.AUDIO_JACK -> wiredAudioReady
+    }
+
+    fun isModeReady(mode: IrOutputMode): Boolean = when (mode) {
+        IrOutputMode.AUTO -> isActiveReady
+        IrOutputMode.BUILT_IN -> builtInAvailable
+        IrOutputMode.FLIPPER_BLE -> flipperBleAddress != null
+        IrOutputMode.FLIPPER_USB -> flipperUsbName != null && flipperUsbHasPermission
+        IrOutputMode.USB_DONGLE -> usbDongleName != null && usbDongleHasPermission
         IrOutputMode.WIFI_HUB -> wifiHub.isConfigured
         IrOutputMode.AUDIO_JACK -> wiredAudioReady
     }

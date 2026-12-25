@@ -53,7 +53,7 @@ class RemotePadWidgetLogicTest {
             listOf("AC:POWER", "AC:TEMP_DOWN", "AC:TEMP_UP", "AC:MODE", "AC:FAN", "AC:SWING_V"),
             daikinDefaults,
         )
-        assertFalse(AcWidgetAction.SWING_V.isSupported(AcProtocolFamily.SAMSUNG))
+        assertFalse(AcWidgetAction.ECO.isSupported(AcProtocolFamily.SAMSUNG))
     }
 
     @Test
@@ -131,9 +131,9 @@ class RemotePadWidgetLogicTest {
 
     @Test
     fun resolveAcActionsFiltersUnsupportedAndInvalidIdsBeforeDefaultsFallback() {
-        // Samsung does not support SWING_V; invalid + unsupported configured list must fall back to defaults.
+        // Samsung does not support ECO; invalid + unsupported configured list must fall back to defaults.
         val fallback = RemotePadWidgetLogic.resolveAcActions(
-            configured = listOf("AC:BOGUS", AcWidgetAction.SWING_V.id),
+            configured = listOf("AC:BOGUS", AcWidgetAction.ECO.id),
             family = AcProtocolFamily.SAMSUNG,
             maxCount = 4,
         )
@@ -144,7 +144,7 @@ class RemotePadWidgetLogicTest {
 
         // Valid subset preserves order, drops unsupported/invalid/duplicates.
         val filtered = RemotePadWidgetLogic.resolveAcActions(
-            configured = listOf(AcWidgetAction.MODE.id, "AC:INVALID", AcWidgetAction.SWING_V.id, AcWidgetAction.POWER.id, AcWidgetAction.MODE.id),
+            configured = listOf(AcWidgetAction.MODE.id, "AC:INVALID", AcWidgetAction.ECO.id, AcWidgetAction.POWER.id, AcWidgetAction.MODE.id),
             family = AcProtocolFamily.SAMSUNG,
             maxCount = 6,
         )

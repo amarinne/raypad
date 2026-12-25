@@ -623,7 +623,7 @@ internal fun ToggleCircleKey(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(6.dp)
+                        .padding(10.dp)
                         .size(8.dp)
                         .clip(CircleShape)
                         .background(colors.primary),

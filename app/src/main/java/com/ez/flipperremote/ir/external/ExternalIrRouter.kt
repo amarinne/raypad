@@ -74,7 +74,7 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
         }
     }
 
-    private val _status = MutableStateFlow(IrTransportStatus(isLoaded = false))
+    private val _status = MutableStateFlow(initialLoadingStatus())
     val status: StateFlow<IrTransportStatus> = _status.asStateFlow()
 
     init {
@@ -238,8 +238,24 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
         runCatching { appContext.unregisterReceiver(usbEventsReceiver) }
     }
 
-    private fun buildStatus(): IrTransportStatus {
+    private fun loadSavedSelection(): Pair<IrOutputMode, WifiHubConfig> {
         val selected = IrOutputMode.fromId(prefs.getString(KEY_MODE, IrOutputMode.AUTO.id))
+        val hubCfg = WifiHubConfig(
+            type = WifiHubType.fromId(prefs.getString(KEY_WIFI_TYPE, WifiHubType.BROADLINK.id)),
+            host = prefs.getString(KEY_WIFI_HOST, "").orEmpty(),
+            macHex = prefs.getString(KEY_WIFI_MAC, "").orEmpty(),
+            deviceTypeHex = prefs.getString(KEY_WIFI_DEV_TYPE, "").orEmpty(),
+        )
+        return selected to hubCfg
+    }
+
+    private fun initialLoadingStatus(): IrTransportStatus {
+        val (selected, hubCfg) = loadSavedSelection()
+        return createInitialLoadingStatus(selected, hubCfg)
+    }
+
+    private fun buildStatus(): IrTransportStatus {
+        val (selected, hubCfg) = loadSavedSelection()
         val btPerm = flipperBle.hasBluetoothPermission()
         val btEnabled = flipperBle.isBluetoothEnabled()
         val fBle = flipperBle.findFlipperDevice()
@@ -250,13 +266,6 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
 
         val dongle = usbDongle.findDongle()
         val donglePerm = usbDongle.hasPermission(dongle)
-
-        val hubCfg = WifiHubConfig(
-            type = WifiHubType.fromId(prefs.getString(KEY_WIFI_TYPE, WifiHubType.BROADLINK.id)),
-            host = prefs.getString(KEY_WIFI_HOST, "").orEmpty(),
-            macHex = prefs.getString(KEY_WIFI_MAC, "").orEmpty(),
-            deviceTypeHex = prefs.getString(KEY_WIFI_DEV_TYPE, "").orEmpty(),
-        )
 
         val wiredAudio = audioIr.hasWiredAudioOutput()
 
@@ -322,6 +331,15 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
         private const val KEY_WIFI_HOST = "wifi_host"
         private const val KEY_WIFI_MAC = "wifi_mac"
         private const val KEY_WIFI_DEV_TYPE = "wifi_dev_type"
+
+        internal fun createInitialLoadingStatus(
+            selectedMode: IrOutputMode,
+            wifiHub: WifiHubConfig,
+        ): IrTransportStatus = IrTransportStatus(
+            selectedMode = selectedMode,
+            wifiHub = wifiHub,
+            isLoaded = false,
+        )
 
         internal fun <T> selectUsbPermissionTarget(
             selected: IrOutputMode,

@@ -70,6 +70,7 @@ private fun fanFunctionPriority(name: String): Int {
 
 internal fun iconForSignal(name: String): ImageVector {
     val k = IrPrimarySignalSelector.normalizeKey(name)
+    val tokens = k.split('_')
     return when {
         k.contains("power") || k.contains("pwr") || k == "on" || k == "off" -> AppIcons.PowerSettingsNew
         k.contains("speed") -> AppIcons.Speed
@@ -95,13 +96,14 @@ internal fun iconForSignal(name: String): ImageVector {
         k.contains("back") || k.contains("return") -> AppIcons.ArrowBack
         k.contains("exit") || k.contains("close") -> AppIcons.Close
         k.contains("info") || k.contains("guide") -> AppIcons.Info
-        k.contains("play") || k.contains("pause") -> AppIcons.PlayArrow
+        k.contains("pause") && !k.contains("play") -> AppIcons.Pause
+        k.contains("play") -> AppIcons.PlayArrow
         k.contains("stop") -> AppIcons.Stop
-        k.contains("prev") -> AppIcons.SkipPrevious
-        k.contains("next") -> AppIcons.SkipNext
-        k.contains("rew") -> AppIcons.FastRewind
-        k.contains("ff") || k.contains("fwd") -> AppIcons.FastForward
-        k.contains("eq") || k.contains("bass") || k.contains("treble") || k.contains("sound") -> AppIcons.Equalizer
+        "prev" in tokens || k.contains("previous") || k.contains("prevtrack") || k.contains("prevch") -> AppIcons.SkipPrevious
+        "next" in tokens || k.contains("nexttrack") || k.contains("nextch") -> AppIcons.SkipNext
+        "rew" in tokens || k.contains("rewind") -> AppIcons.FastRewind
+        "ff" in tokens || "ffwd" in tokens || "fwd" in tokens || k.contains("fast_forward") || k.contains("fastforward") -> AppIcons.FastForward
+        "eq" in tokens || k.contains("equalizer") || k.contains("bass") || k.contains("treble") || k.contains("sound") -> AppIcons.Equalizer
         k.contains("lock") -> AppIcons.Lock
         k.contains("tune") -> AppIcons.Tune
         else -> AppIcons.RadioButtonChecked

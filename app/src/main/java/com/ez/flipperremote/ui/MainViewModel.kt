@@ -48,6 +48,7 @@ import com.ez.flipperremote.subghz.SubGhzTemplateSlot
 import com.ez.flipperremote.tile.HyperOsLockScreenShortcut
 import com.ez.flipperremote.tile.LockScreenShortcutStatus
 import com.ez.flipperremote.tile.QuickSettingsTileHelper
+import com.ez.flipperremote.ui.theme.AppThemeMode
 import com.ez.flipperremote.widget.HomeLauncherFamily
 import com.ez.flipperremote.widget.HomeScreenWidgetPinHelper
 import com.ez.flipperremote.widget.MiuiShortcutPermissionState
@@ -229,6 +230,7 @@ class MainViewModel(
 
     val hasPhoneIr: Boolean get() = ir.hasIrEmitter
     val irTxPulseCount: StateFlow<Long> get() = ir.txPulseCount
+    val themeMode: StateFlow<AppThemeMode> get() = app.themePreferences.mode
     val vibrationConfig: StateFlow<VibrationConfig> get() = haptics.config
     val irTransportStatus: StateFlow<IrTransportStatus> get() = externalIr.status
     private val _irHubDiscoverBusy = MutableStateFlow(false)
@@ -787,6 +789,10 @@ class MainViewModel(
     }
 
     // --- App Preferences, Widgets, Tiles, & Icons ---
+
+    fun setThemeMode(mode: AppThemeMode) {
+        app.themePreferences.setMode(mode)
+    }
 
     fun setDeviceListNavMode(mode: DeviceListNavMode) {
         _deviceListNavMode.value = mode

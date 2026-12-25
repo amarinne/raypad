@@ -75,8 +75,7 @@ enum class AcProtocolFamily(
         "LG", "LG Dual Inverter & standard ACs", 18, 30,
         AcCapabilities(swingH = true, light = true),
     ),
-    // Samsung swing shares the nibble the section checksum overwrites, so the frame cannot carry it.
-    SAMSUNG("Samsung", "Samsung Wind-Free & AR series", 16, 30, AcCapabilities(swingV = false, light = true)),
+    SAMSUNG("Samsung", "Samsung Wind-Free & AR series", 16, 30, AcCapabilities(light = true)),
     TOSHIBA("Toshiba RAS", "Toshiba RAS series", 17, 30),
     SHARP("Sharp", "Sharp AH-X & Plasmacluster", 16, 30),
 }
@@ -191,14 +190,18 @@ object StatefulAcEncoder {
     private const val COOLIX_SLEEP_TOGGLE = 0xB2E003
     private const val COOLIX_TURBO_TOGGLE = 0xB5F5A2
     private const val COOLIX_LIGHT_TOGGLE = 0xB5F5A5
+    /** First three bytes of the Midea `A2` command frame; the rest is `FF FF` and the checksum. */
+    private const val MIDEA_SWING_TOGGLE = 0xA202FF
+    /** Payload of the short Toshiba `F2 0D 01 FE` frame. */
+    private const val TOSHIBA_SWING_TOGGLE = 0x2104
     private const val LG_SWING_V_TOGGLE = 0x8810001
     private const val LG_SWING_H_ON = 0x881316B
     private const val LG_SWING_H_OFF = 0x881317C
     private const val LG_LIGHT_TOGGLE = 0x88C00A6
 
     /**
-     * Encodes a key press that moves [before] to [after]. Coolix and LG carry some features only as
-     * toggle commands, not in the state frame, so those keys send the toggle code.
+     * Encodes a key press that moves [before] to [after]. Coolix, Midea, Toshiba and LG carry some features
+     * only as toggle commands, not in the state frame, so those keys send the toggle code.
      */
     fun encodeTransition(family: AcProtocolFamily, before: AcState, after: AcState): IrBurst {
         val pattern = toggleCommandPattern(family, before, after) ?: return encode(family, after)
@@ -230,6 +233,8 @@ object StatefulAcEncoder {
                 after.light != before.light -> COOLIX_LIGHT_TOGGLE
                 else -> null
             }
+            AcProtocolFamily.MIDEA -> if (after.swing != before.swing) MIDEA_SWING_TOGGLE else null
+            AcProtocolFamily.TOSHIBA -> if (after.swing != before.swing) TOSHIBA_SWING_TOGGLE else null
             AcProtocolFamily.LG -> when {
                 after.swing != before.swing -> LG_SWING_V_TOGGLE
                 after.swingH != before.swingH -> if (after.swingH) LG_SWING_H_ON else LG_SWING_H_OFF
@@ -246,6 +251,15 @@ object StatefulAcEncoder {
             AcProtocolFamily.COOLIX -> coolixPattern(
                 intArrayOf((code ushr 16) and 0xFF, (code ushr 8) and 0xFF, code and 0xFF),
             )
+            AcProtocolFamily.MIDEA -> midea48Pattern(
+                intArrayOf((code ushr 16) and 0xFF, (code ushr 8) and 0xFF, code and 0xFF, 0xFF, 0xFF, 0)
+                    .also { it[5] = mideaChecksum(it) },
+            )
+            AcProtocolFamily.TOSHIBA -> {
+                val b4 = (code ushr 8) and 0xFF
+                val b5 = code and 0xFF
+                toshibaPattern(intArrayOf(0xF2, 0x0D, 0x01, 0xFE, b4, b5, b4 xor b5), 7)
+            }
             AcProtocolFamily.LG -> lgPattern(code)
             else -> null
         }
@@ -257,7 +271,8 @@ object StatefulAcEncoder {
             if (line.startsWith(AC_FAMILY_HEADER, ignoreCase = true) ||
                 line.startsWith(LEGACY_AC_FAMILY_HEADER, ignoreCase = true)
             ) {
-                val raw = line.substringAfter(':').trim().uppercase(Locale.ROOT)
+                // Remotes saved by Recovery carry its note on the same line, after the family name.
+                val raw = line.substringAfter(':').trim().substringBefore(' ').uppercase(Locale.ROOT)
                 return AcProtocolFamily.entries.firstOrNull { it.name == raw }
             }
         }
@@ -284,7 +299,8 @@ object StatefulAcEncoder {
                 body.startsWith("C3") && body.length == 26 -> return AcProtocolFamily.AUX
                 body.startsWith("4DB2") || body.startsWith("B24D") -> return AcProtocolFamily.COOLIX
                 body.startsWith("88") && body.length in 8..10 -> return AcProtocolFamily.LG
-                body.startsWith("23CB26") -> return AcProtocolFamily.MITSUBISHI
+                // 14-byte 23CB26 frames use another layout that no family encodes, whatever the brand.
+                body.startsWith("23CB26") -> return if (body.length == 28) null else AcProtocolFamily.MITSUBISHI
                 body.startsWith("F20D") -> return AcProtocolFamily.TOSHIBA
                 body.startsWith("0142") || body.startsWith("0292") || body.startsWith("0202") -> return AcProtocolFamily.SAMSUNG
                 body.startsWith("A1") && body.length == 12 -> return AcProtocolFamily.MIDEA
@@ -360,6 +376,8 @@ object StatefulAcEncoder {
     private val DAIKIN_FRAME_2 = intArrayOf(0x11, 0xDA, 0x27, 0x00, 0x42, 0x00, 0x00, 0x54)
     private val PANASONIC_HDR = intArrayOf(0x02, 0x20, 0xE0, 0x04, 0x00, 0x00, 0x00, 0x06)
     private val SAMSUNG_SEC0 = applySamsungChecksum(intArrayOf(0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0xF0))
+    private val SAMSUNG_OFF_SEC0 = applySamsungChecksum(intArrayOf(0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0xC0))
+    private val SAMSUNG_OFF_SEC1 = applySamsungChecksum(intArrayOf(0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00))
 
     private val scratchBytes = ThreadLocal.withInitial { IntArray(20) }
 
@@ -372,7 +390,7 @@ object StatefulAcEncoder {
     private val DAIKIN_LSB_NIB = buildLsbNibbleTable(420, 440, 1300)
     private val PANASONIC_LSB_NIB = buildLsbNibbleTable(415, 470, 1255)
     private val AUX_LSB_NIB = buildLsbNibbleTable(550, 550, 1693)
-    private val MITSUBISHI_LSB_NIB = buildLsbNibbleTable(490, 385, 1225)
+    private val MITSUBISHI_LSB_NIB = buildLsbNibbleTable(450, 430, 1300)
     private val GREE_LSB_NIB = buildLsbNibbleTable(630, 560, 1660)
     private val LG_MSB_NIB = buildMsbNibbleTable(530, 540, 1565)
     private val SAMSUNG_LSB_NIB = buildLsbNibbleTable(510, 495, 1495)
@@ -386,11 +404,6 @@ object StatefulAcEncoder {
     private val PANASONIC_HDR_PULSES = IntArray(132).also { out ->
         var p = writePdmFrameLsb(out, 0, PANASONIC_HDR, 8, 3490, 1740, PANASONIC_LSB_NIB)
         out[p++] = 415; out[p] = 10010
-    }
-    private val SAMSUNG_SEC0_PULSES = IntArray(118).also { out ->
-        out[0] = 600; out[1] = 17800
-        var p = writePdmFrameLsb(out, 2, SAMSUNG_SEC0, 7, 3000, 8950, SAMSUNG_LSB_NIB)
-        out[p++] = 510; out[p] = 2970
     }
 
     internal fun buildCoolixBytes(state: AcState): IntArray {
@@ -409,7 +422,8 @@ object StatefulAcEncoder {
         val modeBits = when (state.mode) {
             AcMode.COOL -> 0x0; AcMode.DRY, AcMode.FAN -> 0x4; AcMode.AUTO -> 0x8; AcMode.HEAT -> 0xC
         }
-        val fanBits = when (state.fan) {
+        // Auto and Dry own the fan: remotes send 0x1 there whatever speed is selected.
+        val fanBits = if (state.mode == AcMode.AUTO || state.mode == AcMode.DRY) 0x1 else when (state.fan) {
             AcFanSpeed.AUTO -> 0xB; AcFanSpeed.LOW -> 0x9; AcFanSpeed.MEDIUM -> 0x5
             AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0x3
         }
@@ -455,26 +469,40 @@ object StatefulAcEncoder {
         bytes[0] = 0xA1
         val powerBit = if (state.power) 0x80 else 0x00
         val modeBits = when (state.mode) {
-            AcMode.COOL -> 0x00; AcMode.DRY -> 0x04; AcMode.AUTO -> 0x08; AcMode.HEAT -> 0x0C; AcMode.FAN -> 0x10
+            AcMode.COOL -> 0x00; AcMode.DRY -> 0x01; AcMode.AUTO -> 0x02; AcMode.HEAT -> 0x03; AcMode.FAN -> 0x04
         }
-        val fanBits = when (state.fan) {
-            AcFanSpeed.AUTO -> 0x00; AcFanSpeed.LOW -> 0x01; AcFanSpeed.MEDIUM -> 0x02
-            AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0x03
+        // Auto and Dry own the fan, so their fan field stays 0.
+        val fanBits = if (state.mode == AcMode.AUTO || state.mode == AcMode.DRY) 0x00 else when (state.fan) {
+            AcFanSpeed.AUTO -> 0x20; AcFanSpeed.LOW -> 0x08; AcFanSpeed.MEDIUM -> 0x10
+            AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0x18
         }
         bytes[1] = (powerBit or modeBits or fanBits) and 0xFF
-        bytes[2] = (0x40 or (state.tempC - 17).coerceIn(0, 13)) and 0xFF
-        bytes[3] = if (state.swing) 0xFE else 0xFF
+        bytes[2] = if (state.mode == AcMode.FAN) 0x5E else 0x40 or (state.tempC - 17).coerceIn(0, 13)
+        bytes[3] = 0xFF
         bytes[4] = 0xFF
-        bytes[5] = sumChecksum(bytes, 5)
+        bytes[5] = mideaChecksum(bytes)
     }
+
+    /** Two's complement of the byte sum, computed on bit-reversed bytes. */
+    private fun mideaChecksum(bytes: IntArray): Int {
+        var sum = 0
+        for (i in 0 until 5) sum += reverseByte(bytes[i])
+        return reverseByte(-sum and 0xFF)
+    }
+
+    private fun reverseByte(b: Int): Int = Integer.reverse(b) ushr 24
 
     private fun encodeMidea48(state: AcState): IntArray {
         val primary = scratchBytes.get()!!
         fillMidea48Bytes(state, primary)
+        return midea48Pattern(primary)
+    }
+
+    private fun midea48Pattern(frame: IntArray): IntArray {
         val out = IntArray(200)
-        var p = writePdmFrameMsb(out, 0, primary, 6, 4500, 4300, MIDEA_MSB_NIB)
-        out[p++] = 560; out[p++] = 4500
-        p = writePdmFrameMsb(out, p, primary, 6, 4500, 4300, MIDEA_INV_MSB_NIB)
+        var p = writePdmFrameMsb(out, 0, frame, 6, 4400, 4400, MIDEA_MSB_NIB)
+        out[p++] = 560; out[p++] = 5200
+        p = writePdmFrameMsb(out, p, frame, 6, 4400, 4400, MIDEA_INV_MSB_NIB)
         out[p++] = 560; out[p] = 10000
         return out
     }
@@ -509,11 +537,16 @@ object StatefulAcEncoder {
         val onTimerBit = if (onHours > 0) 0x02 else 0x00
         val offTimerBit = if (offHours > 0) 0x04 else 0x00
         bytes[5] = ((modeNib shl 4) or offTimerBit or onTimerBit or if (state.power) 0x09 else 0x08) and 0xFF
-        bytes[6] = (state.tempC * 2 + if (state.tempHalf) 1 else 0) and 0xFF
+        bytes[6] = when (state.mode) {
+            AcMode.DRY -> 0xC0
+            AcMode.FAN -> 0x32
+            else -> (state.tempC * 2 + if (state.tempHalf) 1 else 0) and 0xFF
+        }
         bytes[7] = 0
-        val fanNib = when (state.fan) {
+        // 0xB is the night/quiet speed, so Turbo sends the top speed. Dry owns the fan.
+        val fanNib = if (state.mode == AcMode.DRY) 0xA else when (state.fan) {
             AcFanSpeed.AUTO -> 0xA; AcFanSpeed.LOW -> 0x3; AcFanSpeed.MEDIUM -> 0x5
-            AcFanSpeed.HIGH -> 0x7; AcFanSpeed.TURBO -> 0xB
+            AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0x7
         }
         bytes[8] = ((fanNib shl 4) or if (state.swing) 0xF else 0x0) and 0xFF
         bytes[9] = if (state.swingH) 0x0F else 0x00
@@ -561,10 +594,11 @@ object StatefulAcEncoder {
         body[6] = (state.tempC * 2) and 0xFF
         body[7] = 0x80
         val fanNib = when (state.fan) {
-            AcFanSpeed.AUTO, AcFanSpeed.TURBO -> 0xA; AcFanSpeed.LOW -> 0x3
-            AcFanSpeed.MEDIUM -> 0x5; AcFanSpeed.HIGH -> 0x7
+            AcFanSpeed.AUTO -> 0xA; AcFanSpeed.LOW -> 0x3
+            AcFanSpeed.MEDIUM -> 0x5; AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0x7
         }
-        body[8] = ((fanNib shl 4) or if (state.swing) 0xF else 0x0) and 0xFF
+        // Louver: 0xF swings, 1..5 hold a position. Remotes never send 0; 3 is the middle.
+        body[8] = ((fanNib shl 4) or if (state.swing) 0xF else 0x3) and 0xFF
         body[9] = if (state.swingH) 0x0D else 0x00
         body[10] = 0; body[11] = 0x06; body[12] = 0x60
         body[13] = (if (state.powerful) 0x20 else 0x00) or (if (state.quiet) 0x01 else 0x00)
@@ -626,34 +660,39 @@ object StatefulAcEncoder {
     }
 
     internal fun buildMitsubishiBytes(state: AcState): IntArray {
-        val bytes = IntArray(14)
+        val bytes = IntArray(18)
         fillMitsubishiBytes(state, bytes)
         return bytes
     }
 
     private fun fillMitsubishiBytes(state: AcState, bytes: IntArray) {
         bytes[0] = 0x23; bytes[1] = 0xCB; bytes[2] = 0x26; bytes[3] = 0x01; bytes[4] = 0
-        bytes[5] = if (state.power) 0x24 else 0x20
+        bytes[5] = if (state.power) 0x20 else 0x00
         bytes[6] = when (state.mode) {
             AcMode.HEAT -> 0x08; AcMode.DRY -> 0x10; AcMode.COOL -> 0x18; AcMode.AUTO -> 0x20; AcMode.FAN -> 0x38
         }
         bytes[7] = (state.tempC - 16).coerceIn(0, 15)
+        bytes[8] = when (state.mode) {
+            AcMode.COOL, AcMode.AUTO -> 0x36; AcMode.DRY -> 0x32; AcMode.HEAT, AcMode.FAN -> 0x30
+        }
+        // 5 is the quiet speed; 4 is the highest. Bit 6 marks the louver field (bits 3-5) as set.
         val fanBits = when (state.fan) {
             AcFanSpeed.AUTO -> 0x00; AcFanSpeed.LOW -> 0x01; AcFanSpeed.MEDIUM -> 0x02
-            AcFanSpeed.HIGH -> 0x03; AcFanSpeed.TURBO -> 0x05
+            AcFanSpeed.HIGH -> 0x03; AcFanSpeed.TURBO -> 0x04
         }
-        bytes[8] = (fanBits or if (state.swing) 0x38 else 0x00) and 0xFF
-        bytes[9] = 0; bytes[10] = 0; bytes[11] = 0
-        bytes[12] = 0x04
-        bytes[13] = sumChecksum(bytes, 13)
+        bytes[9] = 0x40 or fanBits or if (state.swing) 0x38 else 0x00
+        for (i in 10..16) bytes[i] = 0
+        bytes[17] = sumChecksum(bytes, 17)
     }
 
     private fun encodeMitsubishi(state: AcState): IntArray {
         val buf = scratchBytes.get()!!
         fillMitsubishiBytes(state, buf)
-        val out = IntArray(228)
-        var p = writePdmFrameLsb(out, 0, buf, 14, 3500, 1650, MITSUBISHI_LSB_NIB)
-        out[p++] = 490; out[p] = 10000
+        val out = IntArray(584)
+        var p = writePdmFrameLsb(out, 0, buf, 18, 3400, 1700, MITSUBISHI_LSB_NIB)
+        out[p++] = 450; out[p++] = 17000
+        System.arraycopy(out, 0, out, p, 292)
+        out[583] = 10000
         return out
     }
 
@@ -668,7 +707,8 @@ object StatefulAcEncoder {
             AcMode.AUTO -> 0x0; AcMode.COOL -> 0x1; AcMode.DRY -> 0x2; AcMode.FAN -> 0x3; AcMode.HEAT -> 0x4
         }
         val powerBit = if (state.power) 0x08 else 0x00
-        val fanBits = when (state.fan) {
+        // Dry always runs at the lowest fan speed.
+        val fanBits = if (state.mode == AcMode.DRY) 0x10 else when (state.fan) {
             AcFanSpeed.AUTO -> 0x00; AcFanSpeed.LOW -> 0x10; AcFanSpeed.MEDIUM -> 0x20
             AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0x30
         }
@@ -744,20 +784,31 @@ object StatefulAcEncoder {
     internal fun buildSamsungSections(state: AcState): List<IntArray> {
         val sec1 = IntArray(7)
         fillSamsungSec1(state, sec1)
-        return listOf(SAMSUNG_SEC0.copyOf(), sec1)
+        return if (state.power) {
+            listOf(SAMSUNG_SEC0.copyOf(), sec1)
+        } else {
+            listOf(SAMSUNG_OFF_SEC0.copyOf(), SAMSUNG_OFF_SEC1.copyOf(), sec1)
+        }
     }
 
     private fun fillSamsungSec1(state: AcState, sec1: IntArray) {
         sec1[0] = 0x01; sec1[1] = 0x02
-        sec1[2] = 0xA0
+        // Bits 4-6 hold the louver: 0x2 swings, 0x7 is still. The checksum fills the low nibble.
+        sec1[2] = if (state.swing) 0xA0 else 0xF0
         sec1[3] = if (state.light) 0x71 else 0x61
         sec1[4] = (((state.tempC - 16).coerceIn(0, 14)) shl 4) and 0xFF
         val modeNib = when (state.mode) {
             AcMode.AUTO -> 0x0; AcMode.COOL -> 0x1; AcMode.DRY -> 0x2; AcMode.FAN -> 0x3; AcMode.HEAT -> 0x4
         }
-        val fanNib = when (state.fan) {
-            AcFanSpeed.AUTO -> 0x0; AcFanSpeed.LOW -> 0x5; AcFanSpeed.MEDIUM -> 0x9
-            AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0xB
+        // Bit 0 is always set. Auto and Dry own the fan, and Fan mode has no automatic speed.
+        val fanNib = when (state.mode) {
+            AcMode.AUTO -> 0xD
+            AcMode.DRY -> 0x1
+            else -> when (state.fan) {
+                AcFanSpeed.AUTO -> if (state.mode == AcMode.FAN) 0x5 else 0x1
+                AcFanSpeed.LOW -> 0x5; AcFanSpeed.MEDIUM -> 0x9
+                AcFanSpeed.HIGH -> 0xB; AcFanSpeed.TURBO -> 0xF
+            }
         }
         sec1[5] = ((modeNib shl 4) or fanNib) and 0xFF
         sec1[6] = if (state.power) 0xF0 else 0xC0
@@ -779,12 +830,15 @@ object StatefulAcEncoder {
     }
 
     private fun encodeSamsung(state: AcState): IntArray {
-        val sec1 = scratchBytes.get()!!
-        fillSamsungSec1(state, sec1)
-        val out = IntArray(234)
-        System.arraycopy(SAMSUNG_SEC0_PULSES, 0, out, 0, 118)
-        var p = writePdmFrameLsb(out, 118, sec1, 7, 3000, 8950, SAMSUNG_LSB_NIB)
-        out[p++] = 510; out[p] = 10000
+        val sections = buildSamsungSections(state)
+        val out = IntArray(2 + sections.size * 116)
+        out[0] = 600; out[1] = 17800
+        var p = 2
+        for (section in sections) {
+            p = writePdmFrameLsb(out, p, section, 7, 3000, 8950, SAMSUNG_LSB_NIB)
+            out[p++] = 510; out[p++] = 2970
+        }
+        out[p - 1] = 10000
         return out
     }
 
@@ -797,11 +851,12 @@ object StatefulAcEncoder {
     private fun fillToshibaBytes(state: AcState, bytes: IntArray) {
         bytes[0] = 0xF2; bytes[1] = 0x0D; bytes[2] = 0x03; bytes[3] = 0xFC; bytes[4] = 0x01
         val tempNib = (state.tempC - 17).coerceIn(0, 13)
-        bytes[5] = ((tempNib shl 4) or if (state.swing) 0x04 else 0x00) and 0xFF
+        bytes[5] = tempNib shl 4
         val modeBits = if (!state.power) 0x07 else when (state.mode) {
             AcMode.AUTO -> 0x00; AcMode.COOL -> 0x01; AcMode.DRY -> 0x02; AcMode.HEAT -> 0x03; AcMode.FAN -> 0x04
         }
-        val fanNib = when (state.fan) {
+        // Dry owns the fan.
+        val fanNib = if (state.mode == AcMode.DRY) 0x0 else when (state.fan) {
             AcFanSpeed.AUTO -> 0x0; AcFanSpeed.LOW -> 0x4; AcFanSpeed.MEDIUM -> 0x8
             AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0xC
         }
@@ -813,12 +868,17 @@ object StatefulAcEncoder {
     private fun encodeToshiba(state: AcState): IntArray {
         val frame = scratchBytes.get()!!
         fillToshibaBytes(state, frame)
-        val out = IntArray(296)
-        var p = writePdmFrameMsb(out, 0, frame, 9, 4400, 4400, TOSHIBA_MSB_NIB)
-        out[p++] = 540; out[p++] = 7400
-        System.arraycopy(out, 0, out, p, 146)
-        p += 146
-        out[p++] = 540; out[p] = 10000
+        return toshibaPattern(frame, 9)
+    }
+
+    /** Sends a [length]-byte Toshiba frame twice. */
+    private fun toshibaPattern(frame: IntArray, length: Int): IntArray {
+        val frameSize = 2 + length * 16 + 2
+        val out = IntArray(frameSize * 2)
+        val p = writePdmFrameMsb(out, 0, frame, length, 4400, 4400, TOSHIBA_MSB_NIB)
+        out[p] = 540; out[p + 1] = 7400
+        System.arraycopy(out, 0, out, frameSize, frameSize)
+        out[out.lastIndex] = 10000
         return out
     }
 
@@ -837,11 +897,12 @@ object StatefulAcEncoder {
         }
         val fanNib = when (state.fan) {
             AcFanSpeed.AUTO -> 0x2; AcFanSpeed.LOW -> 0x4; AcFanSpeed.MEDIUM -> 0x3
-            AcFanSpeed.HIGH, AcFanSpeed.TURBO -> 0x5
+            AcFanSpeed.HIGH -> 0x5; AcFanSpeed.TURBO -> 0x7
         }
         bytes[6] = ((fanNib shl 4) or modeNib) and 0xFF
         bytes[7] = 0
-        bytes[8] = if (state.swing) 0x0F else 0x00
+        // Bit 3 is always set; the low bits hold the louver.
+        bytes[8] = if (state.swing) 0x0F else 0x08
         bytes[9] = 0x80; bytes[10] = 0; bytes[11] = 0xE0; bytes[12] = 0x01
         var x = 0
         for (i in 0 until 12) x = x xor bytes[i]

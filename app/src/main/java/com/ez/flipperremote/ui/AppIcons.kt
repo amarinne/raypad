@@ -14,7 +14,7 @@ import java.io.InputStreamReader
  * Lazily builds and caches each [ImageVector] on first access.
  */
 object AppIcons {
-    private val cache = arrayOfNulls<ImageVector>(90)
+    private val cache = arrayOfNulls<ImageVector>(91)
     private var splitPaths: List<String>? = null
 
     private val blackFill = SolidColor(Color.Black)
@@ -147,6 +147,7 @@ object AppIcons {
     val PhotoCamera: ImageVector get() = get(87)
     val Notes: ImageVector get() = get(88)
     val HelpOutline: ImageVector get() = get(89)
+    val Pause: ImageVector get() = get(90)
 
         private fun loadPaths(): List<String> {
         val stream = requireNotNull(AppIcons::class.java.getResourceAsStream("/app_icons.txt")) {

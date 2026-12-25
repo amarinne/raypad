@@ -545,6 +545,76 @@ class PhoneNfcEngineTest {
     }
 
     @Test
+    fun rollbackStaysAvailableWhenApplyIsInterruptedTimesOutOrCannotSaveState() = runBlocking {
+        val tmp = Files.createTempDirectory("root-nfc-rollback-").toFile()
+        try {
+            val workDir = File(tmp, "work")
+            val nxp = File(tmp, "libnfc-nxp.conf").apply { writeText("NXP_CORE_CONF={ 20, 02, 04, 01,\n 32, 01, 60\n }\n") }
+            val card = NfcCardProfile(id = "a", title = "Card A", deviceType = "Mifare Classic", uidHex = "11 22 33 44")
+            var behavior: () -> Result<String> = { Result.success("ok") }
+            var scripts = 0
+            var lastScript = ""
+            fun controller() = RootNfcUidController.createForTesting(
+                workDir = workDir,
+                bootCountProvider = { 7 },
+                nxpCandidates = listOf(nxp.absolutePath),
+                scriptRunner = { scripts++; lastScript = it; behavior() },
+            )
+            suspend fun assertRestorable(case: String) {
+                val relaunched = controller()
+                assertTrue("$case: override must be visible after relaunch", relaunched.isOverrideActive())
+                behavior = { Result.success("ok") }
+                assertTrue(case, relaunched.restoreStockConfig().isSuccess)
+                assertTrue(case, lastScript.contains("umount") && lastScript.contains(nxp.canonicalPath))
+                assertFalse(case, relaunched.isOverrideActive())
+            }
+
+            // The app dies, or the job is cancelled, while the root script is mounting.
+            behavior = { throw kotlinx.coroutines.CancellationException("killed") }
+            runCatching { controller().applyStaticUid(card, keepIsoDepSak = false) }
+            assertRestorable("cancelled")
+
+            // Unknown failure after the script may have mounted.
+            behavior = { Result.failure(RootNfcUidController.RootCommandException("timed out", mountStarted = true)) }
+            assertTrue(controller().applyStaticUid(card, keepIsoDepSak = false).isFailure)
+            assertRestorable("timed out")
+
+            // A failed restore keeps the rollback available.
+            behavior = { Result.success("ok") }
+            val live = controller()
+            assertTrue(live.applyStaticUid(card, keepIsoDepSak = false).isSuccess)
+            behavior = { Result.failure(RootNfcUidController.RootCommandException("busy", mountStarted = false)) }
+            assertTrue(live.restoreStockConfig().isFailure)
+            assertRestorable("restore failed")
+
+            // A torn marker from an older build still offers rollback.
+            File(workDir, "active.marker").writeText("")
+            assertTrue(controller().isOverrideActive())
+            // Switching cards fails before the mount: the failed card must not be shown as active.
+            behavior = { Result.failure(RootNfcUidController.RootCommandException("denied", mountStarted = false)) }
+            assertTrue(controller().applyStaticUid(card, keepIsoDepSak = false).isFailure)
+            assertTrue(controller().isOverrideActive())
+            assertEquals(null, controller().readActiveOverrideCard())
+            File(workDir, "active.marker").delete()
+
+            // Root was denied before any mount: nothing to roll back.
+            behavior = { Result.failure(RootNfcUidController.RootCommandException("denied", mountStarted = false)) }
+            assertTrue(controller().applyStaticUid(card, keepIsoDepSak = false).isFailure)
+            assertFalse(controller().isOverrideActive())
+
+            // Rollback state that cannot be saved blocks the mount.
+            behavior = { Result.success("ok") }
+            File(workDir, "active.marker.tmp").mkdirs()
+            scripts = 0
+            assertTrue(controller().applyStaticUid(card, keepIsoDepSak = false).isFailure)
+            assertEquals(0, scripts)
+            assertFalse(controller().isOverrideActive())
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
     fun rootControllerPreservesMarkerOnSwitchFailureUsesStockBaselineAndClearsOnReboot() = runBlocking {
         val tmp = Files.createTempDirectory("root-nfc-ctrl-").toFile()
         try {

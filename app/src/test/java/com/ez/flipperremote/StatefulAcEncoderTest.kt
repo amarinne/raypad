@@ -92,6 +92,13 @@ class StatefulAcEncoderTest {
         assertEquals(AcProtocolFamily.AUX, StatefulAcEncoder.detectFamilyFromBaseHex("0DC340E000A000200000200001C4", "Aux"))
         assertEquals(AcProtocolFamily.SAMSUNG, StatefulAcEncoder.detectFamilyFromBaseHex("070142AF010011F0", "Samsung"))
 
+        // The header must survive a repaired remote being written back through IrFileCodec.
+        val repaired = IrFileCodec.serialize(
+            listOf(IrSignal.Raw("Off", "38000", "0.33", "9000 4500")),
+            headerComment = "RayPad-AC-Family: DAIKIN\n# Composed by RayPad Recovery (Bedroom)",
+        )
+        assertEquals(AcProtocolFamily.DAIKIN, StatefulAcEncoder.parseStatefulFamily(repaired))
+
         val text = StatefulAcEncoder.exportSnapshotIrFile(AcProtocolFamily.AUX, AcState())
         assertTrue(text.contains("# RayPad-AC-Family: AUX"))
         assertEquals(AcProtocolFamily.AUX, StatefulAcEncoder.parseStatefulFamily(text))

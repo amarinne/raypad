@@ -185,7 +185,10 @@ object IrRecoveryEngine {
             name = signalName,
             protocol = protocol.flipperName,
             address = normalizeAddressHex(addressRaw),
-            command = formatCommandHex(clamped),
+            // NECext carries a raw 16-bit command, and real remotes send the code followed by its inverse.
+            command = formatCommandHex(
+                if (protocol == IrScanProtocol.NEC_EXT) clamped or ((clamped.inv() and 0xFF) shl 8) else clamped,
+            ),
         )
     }
 

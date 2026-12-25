@@ -6,11 +6,14 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.lifecycle.ViewModelProvider
 import com.ez.flipperremote.ui.AppScaffold
 import com.ez.flipperremote.ui.MainViewModel
 import com.ez.flipperremote.ui.theme.FlipperRemoteTheme
+import com.ez.flipperremote.ui.theme.applyEdgeToEdgeTheme
+import com.ez.flipperremote.ui.theme.isSystemDarkConfiguration
 import com.ez.flipperremote.widget.HomeScreenWidgetPinHelper
 import com.ez.flipperremote.widget.QuickIrWidgetProvider
 
@@ -20,13 +23,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        applyEdgeToEdgeTheme(
+            darkTheme = app.themePreferences.mode.value.resolveDarkTheme(isSystemDarkConfiguration()),
+        )
         viewModel = ViewModelProvider(this, MainViewModel.factory(app))[MainViewModel::class.java]
         if (shouldHandleLaunchIntent(savedInstanceState != null, intent?.flags ?: 0)) {
             handleIncomingIntent(intent)
         }
         setContent {
-            FlipperRemoteTheme {
+            val themeMode by app.themePreferences.mode.collectAsState()
+            FlipperRemoteTheme(themeMode = themeMode) {
                 AppScaffold(viewModel = viewModel)
             }
         }

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -88,26 +89,7 @@ fun CategoryHandheldRemoteBody(
 
     val extrasForSheet = remember(category, grouped, useTvLayout, fanOrdered) {
         when {
-            useTvLayout -> buildList {
-                if (grouped.power != null && grouped.source != null && grouped.powerOff != null) {
-                    add(grouped.powerOff)
-                }
-                listOfNotNull(
-                    grouped.exit,
-                    grouped.info,
-                    grouped.brightUp,
-                    grouped.brightDown,
-                    grouped.speedUp,
-                    grouped.speedDown,
-                    grouped.playPause,
-                    grouped.prevTrack,
-                    grouped.nextTrack,
-                    grouped.rewind,
-                    grouped.fastForward,
-                    grouped.stop,
-                ).forEach(::add)
-                addAll(grouped.remaining)
-            }
+            useTvLayout -> resolveTvExtras(grouped)
             category == DeviceCategory.FAN -> if (fanOrdered.size > 9) fanOrdered.drop(9) else emptyList()
             category == DeviceCategory.AUDIO -> buildList {
                 listOfNotNull(
@@ -256,8 +238,7 @@ fun CategoryHandheldRemoteBody(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 28.dp),
+                    .padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
@@ -269,7 +250,10 @@ fun CategoryHandheldRemoteBody(
                     columns = GridCells.Fixed(3),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
                 ) {
                     itemsIndexed(extrasForSheet, key = { idx, sig -> "$idx:${sig.name}" }) { _, sig ->
                         HardwareGridKey(
@@ -283,6 +267,42 @@ fun CategoryHandheldRemoteBody(
             }
         }
     }
+}
+
+internal fun resolveTvExtras(grouped: GroupedRemoteLayout): List<IrSignal> {
+    val mainSlots = resolveTvSlots(grouped, extraCount = 1)
+    val usedOnMainPad = buildSet {
+        mainSlots.primaryPower?.let(::add)
+        mainSlots.slot2?.let(::add)
+        mainSlots.slot3?.let(::add)
+        mainSlots.slot4?.let(::add)
+        mainSlots.slot5FallbackInfo?.let(::add)
+        mainSlots.slot6?.let(::add)
+        mainSlots.centerQuick?.let(::add)
+        mainSlots.mute?.let(::add)
+    }
+    val candidates = buildList {
+        listOfNotNull(
+            grouped.powerOff,
+            grouped.exit,
+            grouped.info,
+            grouped.brightUp,
+            grouped.brightDown,
+            grouped.speedUp,
+            grouped.speedDown,
+            grouped.playPause,
+            grouped.prevTrack,
+            grouped.nextTrack,
+            grouped.rewind,
+            grouped.fastForward,
+            grouped.stop,
+        ).forEach { sig -> if (sig !in usedOnMainPad) add(sig) }
+        grouped.remaining.forEach { sig -> if (sig !in usedOnMainPad) add(sig) }
+    }
+    if (candidates.size == 1 && candidates[0] == grouped.exit) {
+        return emptyList()
+    }
+    return candidates
 }
 
 @Composable

@@ -70,8 +70,9 @@ class FlipperUsbIrTransmitter(context: Context) {
         val txEp = outEp
             ?: return@withContext Result.failure(IllegalStateException("Flipper USB TX endpoint unavailable"))
 
-        val command = formatCliCommand(burst, signal)
-        val validationError = validateCliCommand(command, burst)
+        val sent = fitRawLimit(burst)
+        val command = formatCliCommand(sent, signal)
+        val validationError = validateCliCommand(command, sent)
         if (validationError != null) {
             return@withContext Result.failure(IllegalArgumentException(validationError))
         }
@@ -160,6 +161,19 @@ class FlipperUsbIrTransmitter(context: Context) {
             val mfg = manufacturerName?.trim().orEmpty()
             return prod.contains("flipper", ignoreCase = true) ||
                 mfg.contains("flipper", ignoreCase = true)
+        }
+
+        /**
+         * AC frames often go out twice for reliability. When that exceeds the CLI limit, one copy is still a
+         * complete command, so an exact repeat is sent once.
+         */
+        internal fun fitRawLimit(burst: IrBurst): IrBurst {
+            val p = burst.patternUs
+            if (p.size <= MAX_RAW_TIMING_SAMPLES || p.size % 4 != 0) return burst
+            val half = p.size / 2
+            // The last gap differs between the copies, so it is not compared.
+            for (i in 0 until half - 1) if (p[i] != p[half + i]) return burst
+            return IrBurst(burst.frequencyHz, p.copyOf(half), burst.repeatPatternUs, burst.repeatPeriodMs)
         }
 
         internal fun validateCliCommand(command: String, burst: IrBurst): String? {

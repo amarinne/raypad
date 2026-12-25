@@ -433,6 +433,16 @@ class ExternalIrTransportsTest {
         assertNull(FlipperUsbIrTransmitter.validateCliCommand("ir tx raw F:38000 DC:0.33 560", okBurst))
         assertNotNull(FlipperUsbIrTransmitter.validateCliCommand("ir tx raw F:38000 DC:0.33 560", tooLongBurst))
 
+        // A frame sent twice fits the CLI limit as one copy. Daikin sends three different frames and has no shorter form.
+        val on = com.ez.flipperremote.ac.AcState(power = true)
+        val mitsubishi = com.ez.flipperremote.ac.StatefulAcEncoder.encode(com.ez.flipperremote.ac.AcProtocolFamily.MITSUBISHI, on)
+        val single = FlipperUsbIrTransmitter.fitRawLimit(mitsubishi)
+        assertArrayEquals(mitsubishi.patternUs.copyOf(292), single.patternUs)
+        assertNull(FlipperUsbIrTransmitter.validateCliCommand("ir tx raw F:38000 DC:0.33 560", single))
+        val daikin = com.ez.flipperremote.ac.StatefulAcEncoder.encode(com.ez.flipperremote.ac.AcProtocolFamily.DAIKIN, on)
+        assertEquals(daikin, FlipperUsbIrTransmitter.fitRawLimit(daikin))
+        assertEquals(okBurst, FlipperUsbIrTransmitter.fitRawLimit(okBurst))
+
         assertNotNull(FlipperUsbIrTransmitter.detectCliError("Usage: ir tx <protocol> <address> <command>"))
         assertNotNull(FlipperUsbIrTransmitter.detectCliError("Error: invalid argument"))
         assertNotNull(FlipperUsbIrTransmitter.detectCliError("IR transmit failed"))
@@ -762,5 +772,57 @@ class ExternalIrTransportsTest {
         )
         assertEquals("Bluetooth permission needed", noPermStatus.activeSummary)
         assertFalse(noPermStatus.isModeDetected(IrOutputMode.FLIPPER_BLE))
+    }
+
+    @Test
+    fun initialLoadingStatusPreservesSavedSelectionAndWifiHubBeforeProbe() {
+        val hub = WifiHubConfig(type = WifiHubType.TASMOTA, host = "192.168.1.42")
+        val initial = ExternalIrRouter.createInitialLoadingStatus(
+            selectedMode = IrOutputMode.WIFI_HUB,
+            wifiHub = hub,
+        )
+        assertFalse(initial.isLoaded)
+        assertEquals(IrOutputMode.WIFI_HUB, initial.selectedMode)
+        assertEquals(hub, initial.wifiHub)
+        assertNull(initial.resolvedMode)
+        assertFalse(initial.isActiveReady)
+        assertEquals("Checking", initial.activeSummary)
+        assertEquals("Checking", com.ez.flipperremote.ui.irOutputStatusLabel(initial))
+    }
+
+    @Test
+    fun unpermittedUsbOutputIsNotReadyUntilPermissionGranted() {
+        val unpermittedFlipper = IrTransportStatus(
+            selectedMode = IrOutputMode.FLIPPER_USB,
+            resolvedMode = IrOutputMode.FLIPPER_USB,
+            flipperUsbName = "Flipper Zero",
+            flipperUsbHasPermission = false,
+            isLoaded = true,
+        )
+        assertTrue(unpermittedFlipper.needsUsbPermissionForActive)
+        assertFalse(unpermittedFlipper.isActiveReady)
+        assertTrue(unpermittedFlipper.isModeDetected(IrOutputMode.FLIPPER_USB))
+        assertFalse(unpermittedFlipper.isModeReady(IrOutputMode.FLIPPER_USB))
+        assertEquals("Permission needed", com.ez.flipperremote.ui.irOutputStatusLabel(unpermittedFlipper))
+        assertEquals("USB permission needed", unpermittedFlipper.activeSummary)
+
+        val unpermittedDongleAuto = IrTransportStatus(
+            selectedMode = IrOutputMode.AUTO,
+            resolvedMode = IrOutputMode.USB_DONGLE,
+            usbDongleName = "ElkSmart IR",
+            usbDongleHasPermission = false,
+            isLoaded = true,
+        )
+        assertTrue(unpermittedDongleAuto.needsUsbPermissionForActive)
+        assertFalse(unpermittedDongleAuto.isActiveReady)
+        assertFalse(unpermittedDongleAuto.isModeReady(IrOutputMode.AUTO))
+        assertFalse(unpermittedDongleAuto.isModeReady(IrOutputMode.USB_DONGLE))
+        assertEquals("Permission needed", com.ez.flipperremote.ui.irOutputStatusLabel(unpermittedDongleAuto))
+
+        val permittedFlipper = unpermittedFlipper.copy(flipperUsbHasPermission = true)
+        assertFalse(permittedFlipper.needsUsbPermissionForActive)
+        assertTrue(permittedFlipper.isActiveReady)
+        assertTrue(permittedFlipper.isModeReady(IrOutputMode.FLIPPER_USB))
+        assertEquals("Flipper Zero", com.ez.flipperremote.ui.irOutputStatusLabel(permittedFlipper))
     }
 }

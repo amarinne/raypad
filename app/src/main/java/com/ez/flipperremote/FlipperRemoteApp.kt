@@ -9,8 +9,12 @@ import com.ez.flipperremote.ir.PhoneIrTransmitter
 import com.ez.flipperremote.ir.external.ExternalIrRouter
 import com.ez.flipperremote.nfc.PhoneNfcController
 import com.ez.flipperremote.storage.LibraryRepository
+import com.ez.flipperremote.ui.theme.AppThemePreferences
 
 class FlipperRemoteApp : Application() {
+    val themePreferences: AppThemePreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AppThemePreferences(this)
+    }
     val libraryRepository: LibraryRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         LibraryRepository(this)
     }

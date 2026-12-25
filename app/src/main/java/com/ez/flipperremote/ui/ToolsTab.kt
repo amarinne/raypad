@@ -82,6 +82,7 @@ import com.ez.flipperremote.ir.external.IrTransportStatus
 import com.ez.flipperremote.ir.external.WifiHubConfig
 import com.ez.flipperremote.ir.external.WifiHubType
 import com.ez.flipperremote.tile.LockScreenShortcutStatus
+import com.ez.flipperremote.ui.theme.AppThemeMode
 
 @Composable
 fun ToolsTab(
@@ -99,6 +100,7 @@ fun ToolsTab(
     val miImportBusy by viewModel.miImportBusy.collectAsState()
     val rootRequestBusy by viewModel.rootRequestBusy.collectAsState()
     val backupBusy by viewModel.backupBusy.collectAsState()
+    val themeMode by viewModel.themeMode.collectAsState()
     val activeAppIcon by viewModel.activeAppIcon.collectAsState()
     val deviceListNavMode by viewModel.deviceListNavMode.collectAsState()
     val deviceQuickNavPosition by viewModel.deviceQuickNavPosition.collectAsState()
@@ -187,11 +189,31 @@ fun ToolsTab(
             }
 
             item(key = "interface_hdr") { SectionHeading(title = "Interface") }
-            item(key = "list_mode_picker") {
+            item(key = "theme_picker") {
                 Box(modifier = Modifier.padding(bottom = 2.dp)) {
-                    ToolsDeviceListPanel(
+                    ToolsThemePanel(
                         index = 0,
-                        count = 2,
+                        count = 3,
+                        themeMode = themeMode,
+                        onSelectThemeMode = viewModel::setThemeMode,
+                    )
+                }
+            }
+            item(key = "icon_picker") {
+                Box(modifier = Modifier.padding(bottom = 2.dp)) {
+                    ToolsAppIconRow(
+                        index = 1,
+                        count = 3,
+                        activeAppIcon = activeAppIcon,
+                        onSelectAppIcon = viewModel::selectAppIcon,
+                    )
+                }
+            }
+            item(key = "list_mode_picker") {
+                Box(modifier = Modifier.padding(bottom = 4.dp)) {
+                    ToolsDeviceListPanel(
+                        index = 2,
+                        count = 3,
                         navMode = deviceListNavMode,
                         quickNavPosition = deviceQuickNavPosition,
                         dockPosition = deviceDockPosition,
@@ -200,16 +222,6 @@ fun ToolsTab(
                         onQuickNavPosition = viewModel::setDeviceQuickNavPosition,
                         onDockPosition = viewModel::setDeviceDockPosition,
                         onListAnchor = viewModel::setDeviceListAnchor,
-                    )
-                }
-            }
-            item(key = "icon_picker") {
-                Box(modifier = Modifier.padding(bottom = 4.dp)) {
-                    ToolsAppIconRow(
-                        index = 1,
-                        count = 2,
-                        activeAppIcon = activeAppIcon,
-                        onSelectAppIcon = viewModel::selectAppIcon,
                     )
                 }
             }
@@ -509,7 +521,6 @@ private fun <T> SettingsDropdownField(
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
     triggerStatus: String? = null,
-    triggerLeadingDotColor: Color? = null,
     triggerMinHeight: Dp = 46.dp,
     footerActionLabel: String? = null,
     onFooterAction: (() -> Unit)? = null,
@@ -553,13 +564,6 @@ private fun <T> SettingsDropdownField(
                         contentDescription = null,
                         size = 24.dp,
                         cornerRadius = 6.dp,
-                    )
-                } else if (triggerLeadingDotColor != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(triggerLeadingDotColor),
                     )
                 }
                 Text(
@@ -635,7 +639,7 @@ private fun <T> SettingsDropdownField(
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                 color = if (isSelected) {
-                                    MaterialTheme.colorScheme.primary
+                                    MaterialTheme.colorScheme.onPrimaryContainer
                                 } else {
                                     MaterialTheme.colorScheme.onSurface
                                 },
@@ -674,7 +678,7 @@ private fun <T> SettingsDropdownField(
                                 Icon(
                                     imageVector = AppIcons.Check,
                                     contentDescription = "Selected",
-                                    tint = MaterialTheme.colorScheme.primary,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
@@ -864,6 +868,45 @@ private fun SettingsBinaryToggleRow(
     }
 }
 
+internal fun irOutputStatusLabel(status: IrTransportStatus): String = if (!status.isLoaded) {
+    "Checking"
+} else when (status.selectedMode) {
+    IrOutputMode.AUTO -> when {
+        status.needsUsbPermissionForActive -> "Permission needed"
+        else -> when (status.resolvedMode) {
+            IrOutputMode.BUILT_IN -> "Using Phone IR"
+            IrOutputMode.FLIPPER_BLE -> "Using ${status.flipperBleName ?: "Flipper Bluetooth"}"
+            IrOutputMode.FLIPPER_USB -> "Using ${status.flipperUsbName ?: "Flipper USB"}"
+            IrOutputMode.USB_DONGLE -> "Using ${status.usbDongleName ?: "USB-C IR"}"
+            IrOutputMode.WIFI_HUB -> "Using ${status.wifiHub.type.label}"
+            IrOutputMode.AUDIO_JACK -> "Using Audio IR"
+            IrOutputMode.AUTO, null -> "No IR output"
+        }
+    }
+    IrOutputMode.BUILT_IN -> if (status.builtInAvailable) "Ready" else "Unavailable"
+    IrOutputMode.FLIPPER_BLE -> status.flipperBleName ?: when {
+        !status.flipperBleHasPermission -> "Permission needed"
+        !status.bluetoothEnabled -> "Bluetooth off"
+        else -> "Not paired"
+    }
+    IrOutputMode.FLIPPER_USB -> when {
+        status.flipperUsbName == null -> "Not connected"
+        !status.flipperUsbHasPermission -> "Permission needed"
+        else -> status.flipperUsbName
+    }
+    IrOutputMode.USB_DONGLE -> when {
+        status.usbDongleName == null -> "Not connected"
+        !status.usbDongleHasPermission -> "Permission needed"
+        else -> status.usbDongleName
+    }
+    IrOutputMode.WIFI_HUB -> if (status.wifiHub.isConfigured) {
+        "${status.wifiHub.type.label} · ${status.wifiHub.host}"
+    } else {
+        "Enter hub IP"
+    }
+    IrOutputMode.AUDIO_JACK -> if (status.wiredAudioReady) "Wired ready" else "Plug in dongle"
+}
+
 @Composable
 private fun ToolsIrOutputPanel(
     index: Int,
@@ -881,48 +924,24 @@ private fun ToolsIrOutputPanel(
     var hubType by remember(status.wifiHub.type) { mutableStateOf(status.wifiHub.type) }
     var hubHost by remember(status.wifiHub.host) { mutableStateOf(status.wifiHub.host) }
 
-    val isReady = status.isLoaded && status.resolvedMode != null
-
-    val statusLabel = if (!status.isLoaded) {
-        "Checking"
-    } else when (status.selectedMode) {
-        IrOutputMode.AUTO -> when (status.resolvedMode) {
-            IrOutputMode.BUILT_IN -> "Using Phone IR"
-            IrOutputMode.FLIPPER_BLE -> "Using ${status.flipperBleName ?: "Flipper Bluetooth"}"
-            IrOutputMode.FLIPPER_USB -> "Using ${status.flipperUsbName ?: "Flipper USB"}"
-            IrOutputMode.USB_DONGLE -> "Using ${status.usbDongleName ?: "USB-C IR"}"
-            IrOutputMode.WIFI_HUB -> "Using ${status.wifiHub.type.label}"
-            IrOutputMode.AUDIO_JACK -> "Using Audio IR"
-            IrOutputMode.AUTO, null -> "No IR output"
-        }
-        IrOutputMode.BUILT_IN -> if (status.builtInAvailable) "Ready" else "Unavailable"
-        IrOutputMode.FLIPPER_BLE -> status.flipperBleName ?: when {
-            !status.flipperBleHasPermission -> "Permission needed"
-            !status.bluetoothEnabled -> "Bluetooth off"
-            else -> "Not paired"
-        }
-        IrOutputMode.FLIPPER_USB -> status.flipperUsbName ?: "Not connected"
-        IrOutputMode.USB_DONGLE -> status.usbDongleName ?: "Not connected"
-        IrOutputMode.WIFI_HUB -> if (status.wifiHub.isConfigured) {
-            "${status.wifiHub.type.label} · ${status.wifiHub.host}"
-        } else {
-            "Enter hub IP"
-        }
-        IrOutputMode.AUDIO_JACK -> if (status.wiredAudioReady) "Wired ready" else "Plug in dongle"
-    }
+    val isReady = status.isActiveReady
+    val statusLabel = irOutputStatusLabel(status)
 
     val modeOptions = remember(status) {
         IrOutputMode.entries.map { mode ->
-            val modeReady = status.isModeDetected(mode)
+            val modeReady = status.isModeReady(mode)
             val modeStatus = when (mode) {
-                IrOutputMode.AUTO -> when (status.resolvedMode) {
-                    IrOutputMode.BUILT_IN -> "Phone IR"
-                    IrOutputMode.FLIPPER_BLE -> status.flipperBleName ?: "Flipper Bluetooth"
-                    IrOutputMode.FLIPPER_USB -> status.flipperUsbName ?: "Flipper USB"
-                    IrOutputMode.USB_DONGLE -> status.usbDongleName ?: "USB-C IR"
-                    IrOutputMode.WIFI_HUB -> status.wifiHub.type.label
-                    IrOutputMode.AUDIO_JACK -> "Audio IR"
-                    IrOutputMode.AUTO, null -> "None"
+                IrOutputMode.AUTO -> when {
+                    status.needsUsbPermissionForActive -> "Permission needed"
+                    else -> when (status.resolvedMode) {
+                        IrOutputMode.BUILT_IN -> "Phone IR"
+                        IrOutputMode.FLIPPER_BLE -> status.flipperBleName ?: "Flipper Bluetooth"
+                        IrOutputMode.FLIPPER_USB -> status.flipperUsbName ?: "Flipper USB"
+                        IrOutputMode.USB_DONGLE -> status.usbDongleName ?: "USB-C IR"
+                        IrOutputMode.WIFI_HUB -> status.wifiHub.type.label
+                        IrOutputMode.AUDIO_JACK -> "Audio IR"
+                        IrOutputMode.AUTO, null -> "None"
+                    }
                 }
                 IrOutputMode.BUILT_IN -> if (status.builtInAvailable) "Ready" else "Unavailable"
                 IrOutputMode.FLIPPER_BLE -> status.flipperBleName ?: when {
@@ -930,8 +949,16 @@ private fun ToolsIrOutputPanel(
                     !status.bluetoothEnabled -> "Bluetooth off"
                     else -> "Not paired"
                 }
-                IrOutputMode.FLIPPER_USB -> status.flipperUsbName ?: "Not connected"
-                IrOutputMode.USB_DONGLE -> status.usbDongleName ?: "Not connected"
+                IrOutputMode.FLIPPER_USB -> when {
+                    status.flipperUsbName == null -> "Not connected"
+                    !status.flipperUsbHasPermission -> "Permission needed"
+                    else -> status.flipperUsbName
+                }
+                IrOutputMode.USB_DONGLE -> when {
+                    status.usbDongleName == null -> "Not connected"
+                    !status.usbDongleHasPermission -> "Permission needed"
+                    else -> status.usbDongleName
+                }
                 IrOutputMode.WIFI_HUB -> if (status.wifiHub.isConfigured) status.wifiHub.host else "Not configured"
                 IrOutputMode.AUDIO_JACK -> if (status.wiredAudioReady) "Ready" else "Plug in dongle"
             }
@@ -943,7 +970,7 @@ private fun ToolsIrOutputPanel(
                 available = mode == IrOutputMode.AUTO ||
                     mode == IrOutputMode.WIFI_HUB ||
                     mode == IrOutputMode.FLIPPER_BLE ||
-                    modeReady,
+                    status.isModeDetected(mode),
             )
         }
     }
@@ -1021,11 +1048,6 @@ private fun ToolsIrOutputPanel(
                 selected = status.selectedMode,
                 options = modeOptions,
                 onSelect = onSelectMode,
-                triggerLeadingDotColor = if (isReady) {
-                    MaterialTheme.colorScheme.secondary
-                } else {
-                    MaterialTheme.colorScheme.outlineVariant
-                },
                 footerActionLabel = "Scan for outputs",
                 onFooterAction = onRefresh,
                 modifier = Modifier.weight(1f),
@@ -1367,6 +1389,29 @@ private fun ToolsVibrationPanel(
                 raw.trim().toIntOrNull()?.let { onAmplitudeChange(it, true) }
                 showAmplitudeDialog = false
             },
+        )
+    }
+}
+
+@Composable
+private fun ToolsThemePanel(
+    index: Int,
+    count: Int,
+    themeMode: AppThemeMode,
+    onSelectThemeMode: (AppThemeMode) -> Unit,
+) {
+    SegmentedPanelColumn(index = index, count = count) {
+        Text(
+            text = "Theme",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        AppSegmentedBar(
+            count = AppThemeMode.entries.size,
+            selectedIndex = themeMode.ordinal,
+            labelFor = { AppThemeMode.entries[it].label },
+            onSelect = { onSelectThemeMode(AppThemeMode.entries[it]) },
         )
     }
 }

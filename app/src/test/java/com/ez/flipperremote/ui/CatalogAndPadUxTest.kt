@@ -82,4 +82,44 @@ class CatalogAndPadUxTest {
         assertEquals("AA00721A", CatalogPresetLabel.displayModel(real, listOrdinal = 0))
         assertEquals("Samsung AA00721A", CatalogPresetLabel.defaultSaveName(real))
     }
+
+    @Test
+    fun iconForSignalUsesPauseIconAndAvoidsFastForwardSubstringFalsePositives() {
+        assertEquals(AppIcons.Pause, iconForSignal("Pause"))
+        assertEquals(AppIcons.PlayArrow, iconForSignal("Play"))
+        assertEquals(AppIcons.PlayArrow, iconForSignal("Play_pause"))
+        assertEquals(AppIcons.Equalizer, iconForSignal("Sound Effects"))
+        assertEquals(AppIcons.FastForward, iconForSignal("FF"))
+        assertEquals(AppIcons.FastForward, iconForSignal("Fast_Forward"))
+        assertEquals(AppIcons.FastRewind, iconForSignal("REW"))
+        assertEquals(AppIcons.RadioButtonChecked, iconForSignal("Preview"))
+    }
+
+    @Test
+    fun tvMoreSheetOmitsSignalsAlreadyPlacedOnMainPad() {
+        val power = parsed("Power", "02 00 00 00")
+        val exit = parsed("Exit", "2D 00 00 00")
+        val pause = parsed("Pause", "4A 00 00 00")
+        val guide = parsed("Guide", "4F 00 00 00")
+        val stop = parsed("Stop", "46 00 00 00")
+        val chUp = parsed("Ch_next", "12 00 00 00")
+        val chDown = parsed("Ch_prev", "10 00 00 00")
+        val volUp = parsed("Vol_up", "07 00 00 00")
+        val volDown = parsed("Vol_dn", "0B 00 00 00")
+        val extra = parsed("Sound Effects", "99 00 00 00")
+
+        val grouped = RemoteButtonGrouper.group(
+            signals = listOf(power, exit, pause, guide, stop, chUp, chDown, volUp, volDown, extra),
+            category = DeviceCategory.TV,
+        )
+
+        val extras = resolveTvExtras(grouped)
+        val slots = resolveTvSlots(grouped, extraCount = extras.size)
+        assertEquals(exit, slots.slot4)
+        assertEquals(pause, slots.centerQuick)
+        assertFalse("Exit already on main pad should not repeat in More", exit in extras)
+        assertFalse("Pause already on main pad should not repeat in More", pause in extras)
+        assertTrue("Unplaced Stop should appear in More", stop in extras)
+        assertTrue("Unplaced Sound Effects should appear in More", extra in extras)
+    }
 }

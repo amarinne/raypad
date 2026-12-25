@@ -95,6 +95,7 @@ object IrFileCodec {
         }
 
         var pos = 0
+        var nextColon = -1
         while (pos < len) {
             var lineEnd = content.indexOf('\n', pos)
             if (lineEnd < 0) lineEnd = len
@@ -105,14 +106,11 @@ object IrFileCodec {
             while (e > s && content[e - 1] <= ' ') e--
             if (s >= e || content[s] == '#') continue
 
-            var colon = -1
-            for (ci in s until e) {
-                if (content[ci] == ':') {
-                    colon = ci
-                    break
-                }
-            }
-            if (colon <= s) continue
+            // indexOf is vectorized. Keeping the last hit stops files with many colon-free lines from being rescanned.
+            if (nextColon < s) nextColon = content.indexOf(':', s)
+            if (nextColon < 0) break
+            val colon = nextColon
+            if (colon == s || colon >= e) continue
 
             var ke = colon
             while (ke > s && content[ke - 1] <= ' ') ke--

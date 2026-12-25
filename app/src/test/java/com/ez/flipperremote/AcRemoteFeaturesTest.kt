@@ -22,21 +22,21 @@ class AcRemoteFeaturesTest {
     private val cool24 = AcState(power = true, mode = AcMode.COOL, tempC = 24, fan = AcFanSpeed.MEDIUM)
 
     /**
-     * CRC32 of every legacy state per family.
-     * GREE updated from `619fe0f9` to `c07fa50c` after fixing vertical swing to byte 4 low nibble (`0x01` instead of `0x10`).
+     * CRC32 of every basic state per family, so an accidental frame change fails here.
+     * [AcRecordedFramesTest] ties the frames to recordings; update a digest only together with a vector there.
      */
     private val legacyDigests = mapOf(
         AcProtocolFamily.AUX to "1e756450",
-        AcProtocolFamily.COOLIX to "e48df365",
-        AcProtocolFamily.DAIKIN to "a2e6e445",
-        AcProtocolFamily.GREE to "c07fa50c",
+        AcProtocolFamily.COOLIX to "9308e80a",
+        AcProtocolFamily.DAIKIN to "3b3a00d5",
+        AcProtocolFamily.GREE to "e40b862a",
         AcProtocolFamily.LG to "4b7f277",
-        AcProtocolFamily.MIDEA to "a2d8527f",
-        AcProtocolFamily.MITSUBISHI to "3c1d87c1",
-        AcProtocolFamily.PANASONIC to "a1a421fb",
-        AcProtocolFamily.SAMSUNG to "d48a1a51",
-        AcProtocolFamily.SHARP to "da71f33f",
-        AcProtocolFamily.TOSHIBA to "a6a7174e",
+        AcProtocolFamily.MIDEA to "9c213624",
+        AcProtocolFamily.MITSUBISHI to "a4f2c2f1",
+        AcProtocolFamily.PANASONIC to "e9532d2",
+        AcProtocolFamily.SAMSUNG to "6bbe4ed6",
+        AcProtocolFamily.SHARP to "4367aeac",
+        AcProtocolFamily.TOSHIBA to "75e161a3",
     )
 
     @Test

@@ -10,8 +10,9 @@ private const val FREQ_40KHZ = 40_000
 private const val FREQ_56KHZ = 56_000
 private const val DEFAULT_TRAILING_SPACE_US = 5_000
 private const val MIN_FRAME_SPACE_US = 10_000
-private const val MAX_RAW_PULSE_US = 100_000
+private const val MAX_RAW_MARK_US = 100_000
 private const val MAX_RAW_TOTAL_US = 2_000_000L
+private const val MIN_RAW_FRAME_GAP_US = 10_000
 
 object IrProtocolEncoder {
     private val WHITESPACE_REGEX = Regex("\\s+")
@@ -41,25 +42,35 @@ object IrProtocolEncoder {
         }
         val values = ArrayList<Int>(tokens.size + 1)
         var totalUs = 0L
+        // Size and duration up to the last gap between frames that still fits Android's limit.
+        var fittingSize = 0
+        var fittingUs = 0L
         for (token in tokens) {
             val us = token.toIntOrNull()
                 ?: return IrEncodeResult.InvalidSignal("Invalid pulse duration: $token")
             if (us <= 0) return IrEncodeResult.InvalidSignal("Non-positive pulse duration: $us")
-            if (us > MAX_RAW_PULSE_US) {
-                return IrEncodeResult.InvalidSignal("Pulse duration exceeds limit ($us us > $MAX_RAW_PULSE_US us)")
+            // Long spaces are normal gaps between repeated frames; only the total duration bounds them.
+            if (values.size % 2 == 0 && us > MAX_RAW_MARK_US) {
+                return IrEncodeResult.InvalidSignal("Pulse duration exceeds limit ($us us > $MAX_RAW_MARK_US us)")
             }
             totalUs += us.toLong()
-            if (totalUs > MAX_RAW_TOTAL_US) {
-                return IrEncodeResult.InvalidSignal("Total raw burst duration exceeds limit (${MAX_RAW_TOTAL_US / 1_000_000L} s)")
-            }
             values.add(us)
+            if (values.size % 2 == 0 && us >= MIN_RAW_FRAME_GAP_US && totalUs <= MAX_RAW_TOTAL_US) {
+                fittingSize = values.size
+                fittingUs = totalUs
+            }
         }
         if (values.size % 2 == 1) {
             totalUs += DEFAULT_TRAILING_SPACE_US.toLong()
-            if (totalUs > MAX_RAW_TOTAL_US) {
+            values.add(DEFAULT_TRAILING_SPACE_US)
+        }
+        if (totalUs > MAX_RAW_TOTAL_US) {
+            // Long recordings repeat the same frame, so keep the whole frames that fit.
+            if (fittingSize == 0) {
                 return IrEncodeResult.InvalidSignal("Total raw burst duration exceeds limit (${MAX_RAW_TOTAL_US / 1_000_000L} s)")
             }
-            values.add(DEFAULT_TRAILING_SPACE_US)
+            values.subList(fittingSize, values.size).clear()
+            totalUs = fittingUs
         }
         val pattern = values.toIntArray()
         val durationMs = (totalUs / 1_000L).coerceAtLeast(40L)
@@ -257,8 +268,8 @@ object IrProtocolEncoder {
         val invA = a.inv() and 0xFL
         val c = command and 0xFFL
         val invC = c.inv() and 0xFFL
-        // RCA transmits 4-bit address, 8-bit command, ~address, ~command MSB-first at 56 kHz.
-        val bitsMsbFirst = (a shl 20) or (c shl 12) or (invA shl 8) or invC
+        // Flipper files store RCA fields in air order, LSB first: TV Power is `54`, sent as the documented 0x2A.
+        val bits = a or (c shl 4) or (invA shl 12) or (invC shl 16)
 
         val frame = buildPpmFrame(
             preambleMark = 4_000,
@@ -266,10 +277,9 @@ object IrProtocolEncoder {
             bitMark = 500,
             bit1Space = 2_000,
             bit0Space = 1_000,
-            bitsLsbFirst = bitsMsbFirst,
+            bitsLsbFirst = bits,
             bitCount = 24,
             fixedTrailingSpaceUs = 8_000,
-            msbFirst = true,
         )
         return IrBurst(FREQ_56KHZ, frame, frame, 64L)
     }
@@ -364,7 +374,6 @@ object IrProtocolEncoder {
         bitCount: Int,
         targetPeriodUs: Int? = null,
         fixedTrailingSpaceUs: Int? = null,
-        msbFirst: Boolean = false,
     ): IntArray {
         val out = IntArray(2 + bitCount * 2 + 2)
         var idx = 0
@@ -372,8 +381,7 @@ object IrProtocolEncoder {
         out[idx++] = preambleSpace
         var sumUs = preambleMark + preambleSpace
         for (i in 0 until bitCount) {
-            val shift = if (msbFirst) (bitCount - 1 - i) else i
-            val isOne = ((bitsLsbFirst ushr shift) and 1L) == 1L
+            val isOne = ((bitsLsbFirst ushr i) and 1L) == 1L
             val space = if (isOne) bit1Space else bit0Space
             out[idx++] = bitMark
             out[idx++] = space
