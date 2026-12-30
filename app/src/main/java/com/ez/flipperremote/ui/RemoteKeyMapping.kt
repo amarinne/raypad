@@ -53,17 +53,24 @@ internal fun fanOrderedKeys(grouped: GroupedRemoteLayout): List<IrSignal> {
     return pool.sortedBy { fanFunctionPriority(it.name) }
 }
 
+/**
+ * Matches short words only at the start of a token. Anywhere else they sit inside unrelated names: `eco` in
+ * Record, `ion` in Caption, `ice` in Voice, `wind` in Rewind, `air` in Pair.
+ */
+private fun List<String>.anyStartsWith(word: String): Boolean = any { it.startsWith(word) }
+
 private fun fanFunctionPriority(name: String): Int {
     val k = IrPrimarySignalSelector.normalizeKey(name)
+    val tokens = k.split('_')
     return when {
         k.contains("speed") || k.contains("fan") -> 0
-        k.contains("swing") || k.contains("osc") -> 1
-        k.contains("mode") || k.contains("breeze") || k.contains("wind") -> 2
-        k.contains("cool") || k.contains("mist") || k.contains("humid") || k.contains("ice") -> 3
+        k.contains("swing") || tokens.anyStartsWith("osc") -> 1
+        k.contains("mode") || k.contains("breeze") || (tokens.anyStartsWith("wind") && !k.contains("window")) -> 2
+        k.contains("cool") || k.contains("mist") || k.contains("humid") || tokens.anyStartsWith("ice") -> 3
         k.contains("timer") -> 4
-        k.contains("ion") || k.contains("anion") || k.contains("plasma") -> 5
+        tokens.anyStartsWith("ion") || k.contains("anion") || k.contains("plasma") -> 5
         k.contains("sleep") || k.contains("night") -> 6
-        k.contains("light") || k.contains("led") -> 7
+        k.contains("light") || tokens.anyStartsWith("led") -> 7
         else -> 10
     }
 }
@@ -74,18 +81,18 @@ internal fun iconForSignal(name: String): ImageVector {
     return when {
         k.contains("power") || k.contains("pwr") || k == "on" || k == "off" -> AppIcons.PowerSettingsNew
         k.contains("speed") -> AppIcons.Speed
-        k.contains("swing") || k.contains("osc") -> AppIcons.SwapHoriz
-        k.contains("cool") || k.contains("cold") || k.contains("ice") -> AppIcons.AcUnit
+        k.contains("swing") || tokens.anyStartsWith("osc") -> AppIcons.SwapHoriz
+        k.contains("cool") || k.contains("cold") || tokens.anyStartsWith("ice") -> AppIcons.AcUnit
         k.contains("mist") || k.contains("humid") || k.contains("dry") || k.contains("water") -> AppIcons.WaterDrop
-        k.contains("heat") || k.contains("warm") -> AppIcons.WbSunny
-        k.contains("ion") || k.contains("anion") || k.contains("plasma") -> AppIcons.AutoAwesome
+        (k.contains("heat") && !k.contains("theat")) || k.contains("warm") -> AppIcons.WbSunny
+        tokens.anyStartsWith("ion") || k.contains("anion") || k.contains("plasma") -> AppIcons.AutoAwesome
         k.contains("mode") || k.contains("breeze") || k.contains("natural") -> AppIcons.Waves
-        k.contains("fan") || k.contains("wind") || k.contains("air") -> AppIcons.Air
+        k.contains("fan") || (tokens.anyStartsWith("wind") && !k.contains("window")) || tokens.anyStartsWith("air") -> AppIcons.Air
         k.contains("timer") || k.contains("clock") -> AppIcons.Timer
         k.contains("sleep") || k.contains("night") -> AppIcons.Bedtime
-        k.contains("light") || k.contains("led") || k.contains("lamp") -> AppIcons.Lightbulb
+        k.contains("light") || tokens.anyStartsWith("led") || k.contains("lamp") -> AppIcons.Lightbulb
         k.contains("bright") || k.contains("dim") -> AppIcons.BrightnessHigh
-        k.contains("eco") -> AppIcons.Eco
+        tokens.anyStartsWith("eco") -> AppIcons.Eco
         k.contains("turbo") || k.contains("boost") || k.contains("max") -> AppIcons.Bolt
         k.contains("mute") || k.contains("silent") -> AppIcons.VolumeOff
         k.contains("vol") -> AppIcons.VolumeUp
@@ -93,9 +100,10 @@ internal fun iconForSignal(name: String): ImageVector {
         k.contains("home") || k.contains("smart") || k.contains("hub") -> AppIcons.Home
         k.contains("menu") -> AppIcons.Menu
         k.contains("setting") || k.contains("setup") -> AppIcons.Settings
-        k.contains("back") || k.contains("return") -> AppIcons.ArrowBack
+        k.contains("backward") -> AppIcons.FastRewind
+        (k.contains("back") && !k.contains("playback")) || k.contains("return") -> AppIcons.ArrowBack
         k.contains("exit") || k.contains("close") -> AppIcons.Close
-        k.contains("info") || k.contains("guide") -> AppIcons.Info
+        k.contains("info") || k.contains("guide") || k.contains("display") -> AppIcons.Info
         k.contains("pause") && !k.contains("play") -> AppIcons.Pause
         k.contains("play") -> AppIcons.PlayArrow
         k.contains("stop") -> AppIcons.Stop

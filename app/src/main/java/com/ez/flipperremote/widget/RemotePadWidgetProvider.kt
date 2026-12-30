@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
 import android.widget.Toast
@@ -29,6 +30,7 @@ import com.ez.flipperremote.model.SavedItem
 import com.ez.flipperremote.nfc.NfcBroadcastService
 import com.ez.flipperremote.nfc.PhoneNfcState
 import com.ez.flipperremote.storage.ItemImageStore
+import com.ez.flipperremote.storage.reportingStorageFailures
 import com.ez.flipperremote.subghz.SubGhzGroupEngine
 import com.ez.flipperremote.subghz.SubGhzRemoteGroup
 import com.ez.flipperremote.ui.RemoteDisplayFormat
@@ -999,6 +1001,7 @@ class RemotePadWidgetProvider : AppWidgetProvider() {
         private const val COLOR_LABEL_LIGHT = 0xFFECEFF4.toInt()
         private const val COLOR_LABEL_MUTED = 0xFFC2CBD6.toInt()
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            .reportingStorageFailures { Log.w("RemotePadWidget", "Could not save widget state", it) }
 
         internal fun openRemoteRequestCode(widgetId: Int): Int =
             REQUEST_CODE_OPEN_BASE + widgetId * 32 + 1

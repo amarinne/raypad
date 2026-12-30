@@ -42,6 +42,7 @@ data class PhoneNfcCapabilities(
     val hasSuBinary: Boolean = false,
     val rootOverrideActive: Boolean = false,
     val offHostWalletBlockingHce: String? = null,
+    val isLoaded: Boolean = true,
 )
 
 @Immutable

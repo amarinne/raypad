@@ -8,6 +8,8 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import com.ez.flipperremote.ir.IrBurst
+import com.ez.flipperremote.monotonicDeadlineNs
+import com.ez.flipperremote.remainingMonotonicMs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -104,8 +106,8 @@ class AudioIrTransmitter(context: Context) {
                 }
                 track.play()
                 val expectedDurationMs = (totalFrames * 1000L / sampleRateHz).coerceAtLeast(25L)
-                val maxWaitDeadline = System.currentTimeMillis() + expectedDurationMs + DAC_MAX_LATENCY_MS
-                while (isActive && System.currentTimeMillis() < maxWaitDeadline) {
+                val maxWaitDeadlineNs = monotonicDeadlineNs(expectedDurationMs + DAC_MAX_LATENCY_MS)
+                while (isActive && remainingMonotonicMs(maxWaitDeadlineNs) > 0L) {
                     if (track.playbackHeadPosition >= totalFrames) break
                     delay(10L)
                 }

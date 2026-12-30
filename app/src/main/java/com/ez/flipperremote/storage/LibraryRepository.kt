@@ -3,6 +3,7 @@ package com.ez.flipperremote.storage
 import android.content.Context
 import com.ez.flipperremote.ac.AcProtocolFamily
 import com.ez.flipperremote.ac.StatefulAcEncoder
+import com.ez.flipperremote.catalog.SmartIrConverter
 import com.ez.flipperremote.ir.IrFileCodec
 import com.ez.flipperremote.ir.IrPrimarySignalSelector
 import com.ez.flipperremote.model.DeviceCategory
@@ -17,6 +18,7 @@ import com.ez.flipperremote.subghz.SubGhzGroupEngine
 import com.ez.flipperremote.subghz.SubGhzKeyInfo
 import com.ez.flipperremote.subghz.SubGhzRemoteShell
 import com.ez.flipperremote.subghz.SubGhzRemoteTemplate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,6 +30,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -120,11 +123,22 @@ class LibraryRepository private constructor(
                 val flen = file.length()
                 val cached = parsedFileCache[id]?.takeIf { it.lastModified == mtime && it.length == flen }
                 val parsed = cached ?: run {
-                    val content = runCatching { file.readText() }.getOrDefault("")
+                    val rawContent = runCatching { file.readText() }.getOrDefault("")
+                    val content = if (kind == ItemKind.IR) {
+                        val repaired = SmartIrConverter.repairLegacyTiming(rawContent)
+                        if (repaired != rawContent) {
+                            runCatching { writeAtomically(file, repaired) }
+                        }
+                        repaired
+                    } else {
+                        rawContent
+                    }
+                    val actualMtime = file.lastModified()
+                    val actualLen = file.length()
                     val acFam = if (kind == ItemKind.IR) StatefulAcEncoder.parseStatefulFamily(content) else null
                     val subInf = if (kind == ItemKind.SUB_GHZ) SubGhzGroupEngine.parseKeyInfo(content) else null
                     val sum = summarizeFile(kind, content, acFam, subInf)
-                    CachedFileParse(mtime, flen, acFam, subInf, sum).also { parsedFileCache[id] = it }
+                    CachedFileParse(actualMtime, actualLen, acFam, subInf, sum).also { parsedFileCache[id] = it }
                 }
                 val acFamily = parsed.acFamily
                 val subInfo = parsed.subInfo
@@ -183,6 +197,7 @@ class LibraryRepository private constructor(
         reloadAfter: Boolean = false,
     ): Boolean = withContext(Dispatchers.IO) {
         metaMutex.withLock {
+            if (category != null) requireWritableMetaLocked()
             val dir = File(libraryRoot, kind.folder).apply { mkdirs() }
             val existingFiles = dir.listFiles()
                 ?.filter { it.isFile && it.name.endsWith(".${kind.extension}", ignoreCase = true) }
@@ -265,6 +280,8 @@ class LibraryRepository private constructor(
         reloadAfter: Boolean = true,
     ): SavedItem = withContext(Dispatchers.IO) {
         metaMutex.withLock {
+            val writesMeta = pin || !room.isNullOrBlank() || category != null
+            if (writesMeta) requireWritableMetaLocked()
             val dir = File(libraryRoot, kind.folder).apply { mkdirs() }
             val existingNames = dir.listFiles()?.map { it.name }?.toSet().orEmpty()
             val fileName = if (overwriteExisting) {
@@ -276,7 +293,7 @@ class LibraryRepository private constructor(
             writeAtomically(target, content)
             val id = "${kind.folder}/$fileName"
             parsedFileCache.remove(id)
-            if (pin || !room.isNullOrBlank() || category != null) {
+            if (writesMeta) {
                 updateMetaLocked(id) { prev ->
                     prev.copy(
                         pinned = pin || prev.pinned,
@@ -325,7 +342,28 @@ class LibraryRepository private constructor(
     }
 
     suspend fun readContent(item: SavedItem): String? = withContext(Dispatchers.IO) {
-        runCatching { File(item.absolutePath).readText() }.getOrNull()
+        val file = File(item.absolutePath)
+        val text = runCatching { file.readText() }.getOrNull() ?: return@withContext null
+        if (item.kind != ItemKind.IR) return@withContext text
+        val repaired = SmartIrConverter.repairLegacyTiming(text)
+        if (repaired != text) {
+            metaMutex.withLock {
+                if (file.isFile) {
+                    val current = runCatching { file.readText() }.getOrNull()
+                    if (current != null) {
+                        val currentRepaired = SmartIrConverter.repairLegacyTiming(current)
+                        if (currentRepaired != current) {
+                            runCatching { writeAtomically(file, currentRepaired) }
+                            parsedFileCache.remove(item.id)
+                        }
+                        return@withLock currentRepaired
+                    }
+                }
+                repaired
+            }
+        } else {
+            text
+        }
     }
 
     suspend fun overwriteItemContent(item: SavedItem, content: String): SavedItem = withContext(Dispatchers.IO) {
@@ -784,9 +822,9 @@ class LibraryRepository private constructor(
 
     suspend fun deleteItem(item: SavedItem) = withContext(Dispatchers.IO) {
         metaMutex.withLock {
+            val store = readMetaForWriteLocked()
             runCatching { File(item.absolutePath).delete() }
             parsedFileCache.remove(item.id)
-            val store = readMetaForWriteLocked()
             if (item.id in store.items) {
                 val next = store.items.toMutableMap()
                 val removed = next.remove(item.id)
@@ -988,6 +1026,11 @@ class LibraryRepository private constructor(
         val raw = metaFile.readText().replace("\"CARDS_KEYS\"", "\"FLIPPER_KEYS\"")
         if (raw.isBlank()) return LibraryMetaStore()
         return json.decodeFromString<LibraryMetaStore>(raw)
+    }
+
+    /** Fails before a save touches any file, so a refused metadata write cannot leave an extra file behind. */
+    private fun requireWritableMetaLocked() {
+        readMetaForWriteLocked()
     }
 
     private fun writeMetaLocked(store: LibraryMetaStore) {
@@ -1207,14 +1250,17 @@ class LibraryRepository private constructor(
                         else -> {
                             val stem = origFileName.substringBeforeLast('.').take(MAX_BASE_NAME_CHARS)
                             var suffix = 2
-                            var candidate = "${stem}_$suffix.${kind.extension}"
-                            while (File(dir, candidate).exists()) {
+                            var candidate = File(dir, "${stem}_$suffix.${kind.extension}")
+                            // A copy from an earlier restore of this backup is reused instead of repeated.
+                            while (candidate.exists() && !(candidate.isFile && filesHaveSameBytes(candidate, stagedFile))) {
                                 suffix++
-                                candidate = "${stem}_$suffix.${kind.extension}"
+                                candidate = File(dir, "${stem}_$suffix.${kind.extension}")
                             }
-                            copyFileAtomically(stagedFile, File(dir, candidate))
-                            filesRestored++
-                            candidate
+                            if (!candidate.exists()) {
+                                copyFileAtomically(stagedFile, candidate)
+                                filesRestored++
+                            }
+                            candidate.name
                         }
                     }
                     itemIdRemap[origId] = "${kind.folder}/$finalFileName"
@@ -1330,7 +1376,7 @@ class LibraryRepository private constructor(
                 if (n < 0) break
                 readTotal += n
                 if (readTotal > maxBytes) {
-                    error("Backup archive exceeds 50 MB size limit")
+                    error("Backup archive exceeds ${MAX_BACKUP_TOTAL_BYTES / (1024L * 1024L)} MB size limit")
                 }
                 out.write(buf, 0, n)
             }
@@ -1399,7 +1445,7 @@ class LibraryRepository private constructor(
             if (n < 0) break
             readTotal += n
             if (readTotal > maxBytes) {
-                error("Backup archive exceeds 50 MB size limit")
+                error("Backup archive exceeds ${MAX_BACKUP_TOTAL_BYTES / (1024L * 1024L)} MB size limit")
             }
             out.write(buf, 0, n)
         }
@@ -1424,8 +1470,9 @@ class LibraryRepository private constructor(
 
     companion object {
         private const val MAX_BASE_NAME_CHARS = 120
-        private const val MAX_BACKUP_ENTRIES = 2_000
-        private const val MAX_BACKUP_TOTAL_BYTES = 50L * 1024L * 1024L
+        // Export has no limits, so these only stop hostile archives and must stay above any real library.
+        private const val MAX_BACKUP_ENTRIES = 50_000
+        private const val MAX_BACKUP_TOTAL_BYTES = 512L * 1024L * 1024L
         private const val MAX_META_BYTES = 8L * 1024L * 1024L
         private val tmpSeq = AtomicLong(0L)
         private val ITEM_COMPARATOR: Comparator<SavedItem> =
@@ -1439,4 +1486,36 @@ class LibraryRepository private constructor(
                 imagesDir = File(rootDir, ItemImageStore.IMAGES_DIR_NAME),
             )
     }
+}
+
+/**
+ * Opens a SAF destination with `"wt"` so overwriting a larger backup truncates trailing bytes
+ * instead of leaving a broken ZIP end-of-central-directory for external tools. Falls back to `"w"`
+ * (truncating the underlying channel when seekable) for document providers that reject `"wt"`.
+ */
+internal fun openTruncatingOutputStream(
+    openWithMode: (mode: String) -> OutputStream?,
+): OutputStream? {
+    val truncatingError = try {
+        openWithMode("wt")?.let { return it }
+        null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: IllegalArgumentException) {
+        e
+    } catch (e: UnsupportedOperationException) {
+        e
+    } catch (e: FileNotFoundException) {
+        e
+    }
+    val fallback = try {
+        openWithMode("w")
+    } catch (fallbackError: Throwable) {
+        if (truncatingError != null) fallbackError.addSuppressed(truncatingError)
+        throw fallbackError
+    }
+    if (fallback is FileOutputStream) {
+        runCatching { fallback.channel.truncate(0L) }
+    }
+    return fallback
 }

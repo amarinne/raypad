@@ -23,7 +23,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "NfcBroadcastService"
@@ -97,6 +96,7 @@ class NfcBroadcastService : Service() {
             }
             val appCtx = applicationContext
             actionQueue.enqueue(
+                dedupeKey = ACTION_DEDUPE_STOP,
                 runAction = {
                     controller.stopEmulation()
                     QuickIrWidgetProvider.updateAllWidgetsNow(appCtx)
@@ -119,6 +119,7 @@ class NfcBroadcastService : Service() {
             }
             val appCtx = applicationContext
             actionQueue.enqueue(
+                dedupeKey = "$ACTION_DEDUPE_WIDGET_PREFIX$widgetItemId",
                 runAction = {
                     if (app.libraryRepository.items.value.isEmpty()) {
                         app.libraryRepository.reload()
@@ -170,11 +171,14 @@ class NfcBroadcastService : Service() {
 
     internal class SerializedActionQueue(scope: CoroutineScope) {
         private class QueuedAction(
+            val dedupeKey: String?,
             val runAction: suspend () -> Unit,
             val onQueueDrained: () -> Unit,
         )
 
-        private val pendingCount = AtomicInteger(0)
+        private val stateLock = Any()
+        private var pendingCount: Int = 0
+        private val activeKeys = HashSet<String>()
         private val channel = Channel<QueuedAction>(Channel.UNLIMITED)
 
         init {
@@ -186,7 +190,12 @@ class NfcBroadcastService : Service() {
                                 runCatching { Log.w(TAG, "Serialized NFC service action failed", err) }
                             }
                         } finally {
-                            if (pendingCount.decrementAndGet() == 0) {
+                            val drained = synchronized(stateLock) {
+                                if (item.dedupeKey != null) activeKeys.remove(item.dedupeKey)
+                                pendingCount--
+                                pendingCount == 0
+                            }
+                            if (drained) {
                                 runCatching { item.onQueueDrained() }
                             }
                         }
@@ -195,19 +204,37 @@ class NfcBroadcastService : Service() {
             }
         }
 
-        fun hasPendingActions(): Boolean = pendingCount.get() > 0
+        fun hasPendingActions(): Boolean = synchronized(stateLock) { pendingCount > 0 }
 
+        /**
+         * Enqueues an action for serialized execution. When [dedupeKey] is non-null and an action
+         * with the same key is already running or queued, the duplicate is dropped (returning
+         * `false`) so rapid double-taps on a slow widget toggle cannot bounce Start -> Stop.
+         */
         fun enqueue(
+            dedupeKey: String? = null,
             runAction: suspend () -> Unit,
             onQueueDrained: () -> Unit,
-        ) {
-            pendingCount.incrementAndGet()
-            val res = channel.trySend(QueuedAction(runAction, onQueueDrained))
+        ): Boolean {
+            synchronized(stateLock) {
+                if (dedupeKey != null && !activeKeys.add(dedupeKey)) {
+                    return false
+                }
+                pendingCount++
+            }
+            val res = channel.trySend(QueuedAction(dedupeKey, runAction, onQueueDrained))
             if (res.isFailure) {
-                if (pendingCount.decrementAndGet() == 0) {
+                val drained = synchronized(stateLock) {
+                    if (dedupeKey != null) activeKeys.remove(dedupeKey)
+                    pendingCount--
+                    pendingCount == 0
+                }
+                if (drained) {
                     onQueueDrained()
                 }
+                return false
             }
+            return true
         }
     }
 
@@ -215,6 +242,8 @@ class NfcBroadcastService : Service() {
         const val ACTION_WIDGET_NFC_TOGGLE = "com.ez.flipperremote.ACTION_WIDGET_NFC_TOGGLE"
         const val EXTRA_WIDGET_NFC_ITEM_ID = "extra_widget_nfc_item_id"
         internal const val EXTRA_SESSION_GENERATION = "extra_nfc_session_generation"
+        internal const val ACTION_DEDUPE_STOP = "stop"
+        internal const val ACTION_DEDUPE_WIDGET_PREFIX = "widget_toggle:"
         private val serviceLock = Any()
         private var latestStartId: Int = -1
         private val activeServiceRef = AtomicReference<NfcBroadcastService?>(null)

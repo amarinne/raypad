@@ -21,7 +21,12 @@ object SmartIrConverter {
     private val lenientJson = Json { ignoreUnknownKeys = true; isLenient = true }
     private const val BROADLINK_IR_HEADER = 0x26
     private const val BROADLINK_TERMINATOR = 0x0D05
-    private const val BROADLINK_TICK_US = 269.0 / 8.192
+    /** One BroadLink tick is 8192/269 us (about 2^-15 s), the inverse of what [com.ez.flipperremote.ir.external.BroadLinkProtocol] sends. */
+    private const val BROADLINK_TICK_US = 8192.0 / 269.0
+    /** Tick size used up to 1.0.3, which made every BroadLink recording 7.8% too long. */
+    private const val LEGACY_BROADLINK_TICK_US = 269.0 / 8.192
+    private const val LEGACY_HEADER = "# Converted from SmartIR ("
+    private const val HEADER_SCAN_CHARS = 512
 
     fun convertJsonToFlipperIr(rawJson: String, label: String = "SmartIR"): Result<String> = runCatching {
         val cleaned = trailingCommaRegex.replace(rawJson, "$1")
@@ -52,7 +57,36 @@ object SmartIrConverter {
             )
         }
         if (signals.isEmpty()) error("No decodable IR signals in $label")
-        IrFileCodec.serialize(signals, headerComment = "Converted from SmartIR ($label)")
+        IrFileCodec.serialize(signals, headerComment = "Converted from SmartIR: $label")
+    }
+
+    /**
+     * Corrects recordings converted up to 1.0.3 without downloading them again. Each stored duration was a rounded
+     * multiple of the old tick, so the original tick count is recovered exactly. ESPHome recordings carry the same
+     * header but real microseconds, which do not all sit on that grid, so they are returned unchanged.
+     */
+    fun repairLegacyTiming(text: String): String {
+        val scanLimit = minOf(text.length, HEADER_SCAN_CHARS) - 1
+        if (scanLimit < 0 || text.lastIndexOf(LEGACY_HEADER, startIndex = scanLimit) < 0) return text
+        val lines = text.split('\n').toMutableList()
+        var repaired = false
+        for (i in lines.indices) {
+            val line = lines[i]
+            if (!line.startsWith("data:")) continue
+            val rawParts = line.substringAfter(':').trim().split(' ')
+            val fixed = ArrayList<Int>(rawParts.size)
+            for (part in rawParts) {
+                val us = part.toIntOrNull() ?: return text
+                val ticks = (us / LEGACY_BROADLINK_TICK_US).roundToInt()
+                if (ticks <= 0 || (ticks * LEGACY_BROADLINK_TICK_US).roundToInt() != us) return text
+                fixed.add((ticks * BROADLINK_TICK_US).roundToInt())
+            }
+            val suffix = if (line.endsWith('\r')) "\r" else ""
+            lines[i] = fixed.joinToString(" ", prefix = "data: ", postfix = suffix)
+            repaired = true
+        }
+        if (!repaired) return text
+        return lines.joinToString("\n").replaceFirst(LEGACY_HEADER, "# Converted from SmartIR: (")
     }
 
     fun decodeBroadlinkBase64(b64: String): IntArray? {

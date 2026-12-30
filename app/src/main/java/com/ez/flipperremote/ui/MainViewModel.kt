@@ -40,6 +40,8 @@ import com.ez.flipperremote.model.SavedItem
 import com.ez.flipperremote.nfc.PhoneNfcState
 import com.ez.flipperremote.recovery.DraftButton
 import com.ez.flipperremote.recovery.IrScanProtocol
+import com.ez.flipperremote.storage.openTruncatingOutputStream
+import com.ez.flipperremote.storage.reportingStorageFailures
 import com.ez.flipperremote.subghz.SubGhzGroupEngine
 import com.ez.flipperremote.subghz.SubGhzRemoteGroup
 import com.ez.flipperremote.subghz.SubGhzRemoteShell
@@ -307,9 +309,11 @@ class MainViewModel(
     private val _initialLibraryLoaded = MutableStateFlow(false)
     val initialLibraryLoaded: StateFlow<Boolean> = _initialLibraryLoaded.asStateFlow()
 
+    private val editScope = viewModelScope.reportingStorageFailures { emitError("Could not save changes") }
+
     val devices: DeviceSessionCoordinator = DeviceSessionCoordinator(
         app = app,
-        scope = viewModelScope,
+        scope = editScope,
         hasOfficialSu = { _officialStatus.value.hasSuBinary },
         pushRoute = ::pushRouteInternal,
         finishSetupTo = ::finishSetupToInternal,
@@ -322,7 +326,7 @@ class MainViewModel(
 
     val catalog: CatalogCoordinator = CatalogCoordinator(
         app = app,
-        scope = viewModelScope,
+        scope = editScope,
         pushRoute = ::pushRouteInternal,
         finishSetupTo = ::finishSetupToInternal,
         onSavedRemote = { saved, seededAc, sendToFlipper ->
@@ -336,7 +340,7 @@ class MainViewModel(
 
     val matchRecovery: MatchRecoveryCoordinator = MatchRecoveryCoordinator(
         app = app,
-        scope = viewModelScope,
+        scope = editScope,
         pullBusyFlow = _pullBusy,
         catalogState = { catalog.irdbUi.value },
         pushRoute = ::pushRouteInternal,
@@ -455,8 +459,13 @@ class MainViewModel(
 
     fun onAppBackgrounded() {
         ir.stopContinuous()
+        catalog.onAppBackgrounded()
         matchRecovery.stopAutoScan()
         externalIr.onAppBackgrounded()
+    }
+
+    fun onAppStopped() {
+        matchRecovery.stopUsbCaptureIfListening()
     }
 
     override fun onCleared() {
@@ -642,6 +651,7 @@ class MainViewModel(
             AppRoute.Repair -> matchRecovery.onLeaveRepair()
             AppRoute.IdentifyRemote -> matchRecovery.onLeaveIdentifyRemote()
             AppRoute.ScanCard -> nfc.stopScanning()
+            is AppRoute.Fob -> devices.clearPendingSubGhzSlotImport()
             else -> Unit
         }
     }
@@ -1105,8 +1115,16 @@ class MainViewModel(
     }
 
     fun importExternalUri(uri: Uri) {
+        importUriInternal(uri, pendingSlot = null)
+    }
+
+    fun importUriForSubGhzSlot(uri: Uri) {
         val pendingSlot = devices.consumePendingSubGhzSlotImport()
-        viewModelScope.launch {
+        importUriInternal(uri, pendingSlot = pendingSlot)
+    }
+
+    private fun importUriInternal(uri: Uri, pendingSlot: Pair<String, String>?) {
+        editScope.launch {
             bridge.importFromUri(uri, library).fold(
                 onSuccess = { saved ->
                     if (pendingSlot != null && saved.kind == ItemKind.SUB_GHZ) {
@@ -1204,7 +1222,9 @@ class MainViewModel(
         _backupBusy.value = true
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val summary = app.contentResolver.openOutputStream(uri)?.use { out ->
+                val summary = openTruncatingOutputStream { mode ->
+                    app.contentResolver.openOutputStream(uri, mode)
+                }?.use { out ->
                     library.exportBackupZip(out).getOrThrow()
                 } ?: error("Could not open backup destination")
                 val imgPart = if (summary.imagesCount > 0) " · ${summary.imagesCount} photos" else ""

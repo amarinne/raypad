@@ -3,6 +3,7 @@ package com.ez.flipperremote.catalog
 import android.content.Context
 import com.ez.flipperremote.ac.AcState
 import com.ez.flipperremote.ac.StatefulAcEncoder
+import com.ez.flipperremote.interruptingOnCancel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -208,7 +209,7 @@ class IrdbRepository(private val context: Context) {
             ?: return@withContext Result.failure(IllegalArgumentException("Invalid catalog path: ${entry.path}"))
         if (target.isFile && target.length() > 0L) {
             cachedUniqueKeys.add(entry.uniqueKey)
-            return@withContext runCatching { target.readText() }
+            return@withContext runCatching { readCachedIr(target) }
         }
         val source = getCatalog().sources.firstOrNull { it.id == entry.sourceId }
             ?: IrdbIndexEngine.DEFAULT_SOURCES.firstOrNull { it.id == entry.sourceId }
@@ -217,7 +218,7 @@ class IrdbRepository(private val context: Context) {
         withKeyLock(entry.uniqueKey) {
             if (target.isFile && target.length() > 0L) {
                 cachedUniqueKeys.add(entry.uniqueKey)
-                return@withKeyLock runCatching { target.readText() }
+                return@withKeyLock runCatching { readCachedIr(target) }
             }
             val job = currentCoroutineContext()[Job]
             val result = runCatching {
@@ -227,30 +228,23 @@ class IrdbRepository(private val context: Context) {
                     readTimeout = 15_000
                     requestMethod = "GET"
                 }
-                val cancelHandle = job?.invokeOnCompletion { cause ->
-                    if (cause != null) {
-                        // Dispatch off the caller thread (often Main) so disconnect() never throws NetworkOnMainThreadException.
-                        Dispatchers.IO.dispatch(kotlin.coroutines.EmptyCoroutineContext, Runnable {
-                            runCatching { conn.disconnect() }
-                        })
-                    }
-                }
                 val downloaded = try {
-                    val code = conn.responseCode
-                    if (code != HttpURLConnection.HTTP_OK) {
-                        error("HTTP $code fetching ${entry.brand} ${entry.model}")
-                    }
-                    val declaredLen = conn.contentLengthLong
-                    if (declaredLen > MAX_IR_RESPONSE_BYTES) {
-                        error("Response too large ($declaredLen bytes) fetching ${entry.brand} ${entry.model}")
-                    }
-                    conn.inputStream.use { stream ->
-                        readBoundedUtf8(stream, MAX_IR_RESPONSE_BYTES) {
-                            job?.ensureActive()
+                    interruptingOnCancel(interrupt = conn::disconnect) {
+                        val code = conn.responseCode
+                        if (code != HttpURLConnection.HTTP_OK) {
+                            error("HTTP $code fetching ${entry.brand} ${entry.model}")
+                        }
+                        val declaredLen = conn.contentLengthLong
+                        if (declaredLen > MAX_IR_RESPONSE_BYTES) {
+                            error("Response too large ($declaredLen bytes) fetching ${entry.brand} ${entry.model}")
+                        }
+                        conn.inputStream.use { stream ->
+                            readBoundedUtf8(stream, MAX_IR_RESPONSE_BYTES) {
+                                job?.ensureActive()
+                            }
                         }
                     }
                 } finally {
-                    cancelHandle?.dispose()
                     runCatching { conn.disconnect() }
                 }
                 val isSmartIr = entry.sourceId == IrdbRemoteEntry.SOURCE_SMART_IR || entry.path.endsWith(".json", true)
@@ -271,6 +265,8 @@ class IrdbRepository(private val context: Context) {
             }
             result.exceptionOrNull()?.let { err ->
                 if (err is CancellationException) throw err
+                // A cancelled download fails with the socket error from disconnect().
+                currentCoroutineContext().ensureActive()
                 if (err is java.net.UnknownHostException ||
                     err is java.net.ConnectException ||
                     err is java.net.SocketTimeoutException
@@ -386,6 +382,14 @@ class IrdbRepository(private val context: Context) {
             val canonicalTarget = runCatching { target.canonicalFile.toPath() }.getOrNull() ?: return null
             if (!canonicalTarget.startsWith(canonicalRoot) || canonicalTarget == canonicalRoot) return null
             return target
+        }
+
+        /** Reads a cached preset and stores it back once if it was converted with the old BroadLink tick. */
+        internal fun readCachedIr(target: File): String {
+            val text = target.readText()
+            val repaired = SmartIrConverter.repairLegacyTiming(text)
+            if (repaired != text) runCatching { writeAtomically(target, repaired) }
+            return repaired
         }
 
         internal fun isValidFlipperIrContent(text: String): Boolean {

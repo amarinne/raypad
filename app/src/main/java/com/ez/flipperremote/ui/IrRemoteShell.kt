@@ -72,6 +72,7 @@ fun CategoryHandheldRemoteBody(
     var localTxCount by remember { mutableLongStateOf(0L) }
     var lastPressed by remember { mutableStateOf<String?>(null) }
     var showExtrasSheet by remember { mutableStateOf(false) }
+    val holdPressCoordinator = remember { HoldPressCoordinator() }
 
     val startHoldTracked: (IrSignal) -> Unit = { sig ->
         if (externalTxCount == null) localTxCount++
@@ -181,7 +182,10 @@ fun CategoryHandheldRemoteBody(
         }
     }
 
-    CompositionLocalProvider(LocalHighlightedSignals provides highlightedSignalNames) {
+    CompositionLocalProvider(
+        LocalHighlightedSignals provides highlightedSignalNames,
+        LocalHoldPressCoordinator provides holdPressCoordinator,
+    ) {
         HandheldRemoteShell(
             categoryLabel = category.label.uppercase(Locale.ROOT),
             lastPressed = lastPressed,
@@ -231,37 +235,37 @@ fun CategoryHandheldRemoteBody(
                 )
             }
         }
-    }
 
-    if (showExtrasSheet && extrasForSheet.isNotEmpty()) {
-        AppBottomSheet(onDismiss = { showExtrasSheet = false }) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = "More keys",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 24.dp),
+        if (showExtrasSheet && extrasForSheet.isNotEmpty()) {
+            AppBottomSheet(onDismiss = { showExtrasSheet = false }) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f, fill = false),
+                        .padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    itemsIndexed(extrasForSheet, key = { idx, sig -> "$idx:${sig.name}" }) { _, sig ->
-                        HardwareGridKey(
-                            signal = sig,
-                            height = 60.dp,
-                            onStartHold = startHoldTracked,
-                            onStopHold = onStopHold,
-                        )
+                    Text(
+                        text = "More keys",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false),
+                    ) {
+                        itemsIndexed(extrasForSheet, key = { idx, sig -> "$idx:${sig.name}" }) { _, sig ->
+                            HardwareGridKey(
+                                signal = sig,
+                                height = 60.dp,
+                                onStartHold = startHoldTracked,
+                                onStopHold = onStopHold,
+                            )
+                        }
                     }
                 }
             }

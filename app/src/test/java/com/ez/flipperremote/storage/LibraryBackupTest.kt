@@ -9,8 +9,13 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 class LibraryBackupTest {
@@ -194,6 +199,152 @@ class LibraryBackupTest {
             repo.reload()
             val reloaded = repo.items.value.first { it.id == saved.id }
             assertEquals("Safe", reloaded.title)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    private fun irFile(command: String) =
+        "Filetype: IR signals file\nVersion: 1\nname: Power\ntype: parsed\nprotocol: NEC\naddress: 04 00 00 00\ncommand: $command 00 00 00\n"
+
+    @Test
+    fun restoringTheSameBackupTwiceAddsNoMoreCopiesOfAnEditedRemote() = runBlocking {
+        val srcRoot = Files.createTempDirectory("raypad-backup-twice-src-").toFile()
+        val dstRoot = Files.createTempDirectory("raypad-backup-twice-dst-").toFile()
+        try {
+            val out = ByteArrayOutputStream()
+            LibraryRepository.createForDirectory(srcRoot).run {
+                saveFile(ItemKind.IR, "TV", irFile("08"))
+                exportBackupZip(out).getOrThrow()
+            }
+            val dst = LibraryRepository.createForDirectory(dstRoot)
+            dst.saveFile(ItemKind.IR, "TV", irFile("09"))
+
+            assertEquals(1, dst.restoreBackupZip(ByteArrayInputStream(out.toByteArray())).getOrThrow().filesCount)
+            assertEquals(0, dst.restoreBackupZip(ByteArrayInputStream(out.toByteArray())).getOrThrow().filesCount)
+            assertEquals(listOf("TV.ir", "TV_2.ir"), dst.items.value.map { it.fileName }.sorted())
+        } finally {
+            srcRoot.deleteRecursively()
+            dstRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun everyLibraryThatExportsCanBeRestored() = runBlocking {
+        val srcRoot = Files.createTempDirectory("raypad-backup-large-src-").toFile()
+        val dstRoot = Files.createTempDirectory("raypad-backup-large-dst-").toFile()
+        try {
+            val dir = File(srcRoot, "library/infrared").apply { mkdirs() }
+            repeat(2_100) { File(dir, "Remote_$it.ir").writeText(irFile("08")) }
+            val out = ByteArrayOutputStream()
+            LibraryRepository.createForDirectory(srcRoot).exportBackupZip(out).getOrThrow()
+            val restored = LibraryRepository.createForDirectory(dstRoot)
+                .restoreBackupZip(ByteArrayInputStream(out.toByteArray())).getOrThrow()
+            assertEquals(2_100, restored.filesCount)
+        } finally {
+            srcRoot.deleteRecursively()
+            dstRoot.deleteRecursively()
+        }
+    }
+
+    /** With unreadable metadata every write is refused, so it must be refused before files change. */
+    @Test
+    fun corruptMetadataRefusesDeleteAndSaveBeforeTouchingFiles() = runBlocking {
+        val root = Files.createTempDirectory("raypad-meta-refuse-").toFile()
+        try {
+            val repo = LibraryRepository.createForDirectory(root)
+            val tv = repo.saveFile(ItemKind.IR, "TV", irFile("08"))
+            File(root, "library_meta.json").writeText("{not valid json")
+            val dir = File(root, "library/infrared")
+
+            assertTrue(runCatching { repo.deleteItem(tv) }.isFailure)
+            assertTrue("A refused delete must keep the remote", File(tv.absolutePath).isFile)
+
+            assertTrue(runCatching { repo.saveFile(ItemKind.IR, "Fan", irFile("09"), pin = true) }.isFailure)
+            assertTrue(
+                runCatching {
+                    repo.saveFileIfContentDistinct(ItemKind.IR, "Fan", irFile("09"), category = DeviceCategory.FAN)
+                }.isFailure,
+            )
+            assertEquals("A refused save must leave no file behind", listOf("TV.ir"), dir.list()!!.toList())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun overwritingLargerBackupTruncatesSoExternalZipToolsCanReadIt() = runBlocking {
+        val root = Files.createTempDirectory("raypad-backup-trunc-").toFile()
+        try {
+            val repo = LibraryRepository.createForDirectory(root)
+            repo.saveFile(ItemKind.IR, "TV", irFile("08"))
+
+            // First confirm Android 10+ non-truncating "w" breaks external ZipFile readers when overwriting a larger file.
+            val brokenTarget = File(root, "non_truncating.zip").apply { writeBytes(ByteArray(80_000) { 0x5A }) }
+            RandomAccessFile(brokenTarget, "rw").use { raf ->
+                val noTruncOut = object : OutputStream() {
+                    override fun write(b: Int) = raf.write(b)
+                    override fun write(b: ByteArray, off: Int, len: Int) = raf.write(b, off, len)
+                }
+                repo.exportBackupZip(noTruncOut).getOrThrow()
+            }
+            assertEquals("Non-truncating write leaves trailing bytes behind", 80_000L, brokenTarget.length())
+            assertTrue(
+                "Non-truncating write over a larger file breaks ZipFile EOCD lookup",
+                runCatching { ZipFile(brokenTarget).use { it.entries().toList() } }.isFailure,
+            )
+
+            // openTruncatingOutputStream requests "wt" first and produces a clean ZipFile archive.
+            val wtTarget = File(root, "wt_backup.zip").apply { writeBytes(ByteArray(80_000) { 0x5A }) }
+            val triedModes = mutableListOf<String>()
+            openTruncatingOutputStream { mode ->
+                triedModes.add(mode)
+                FileOutputStream(wtTarget, false)
+            }!!.use { out -> repo.exportBackupZip(out).getOrThrow() }
+            assertEquals(listOf("wt"), triedModes)
+            assertTrue("Truncated backup must be much smaller than old 80 KB file", wtTarget.length() < 8_192L)
+            ZipFile(wtTarget).use { zf ->
+                assertTrue(zf.getEntry("library/infrared/TV.ir") != null)
+                assertTrue(zf.getEntry("library_meta.json") != null)
+            }
+
+            // Providers that reject "wt" fall back to "w" and truncate seekable FileOutputStream channels.
+            for (rejection in listOf(
+                IllegalArgumentException("Bad mode wt"),
+                UnsupportedOperationException("wt unsupported"),
+                FileNotFoundException("Invalid mode wt"),
+            )) {
+                val fallbackTarget = File(root, "fallback_${rejection.javaClass.simpleName}.zip")
+                    .apply { writeBytes(ByteArray(80_000) { 0x5A }) }
+                val fallbackModes = mutableListOf<String>()
+                val raf = RandomAccessFile(fallbackTarget, "rw")
+                try {
+                    openTruncatingOutputStream { mode ->
+                        fallbackModes.add(mode)
+                        if (mode == "wt") throw rejection
+                        // Non-truncating FileOutputStream backed by existing RW descriptor (like Android "w").
+                        FileOutputStream(raf.fd)
+                    }!!.use { out -> repo.exportBackupZip(out).getOrThrow() }
+                } finally {
+                    runCatching { raf.close() }
+                }
+                assertEquals(listOf("wt", "w"), fallbackModes)
+                assertEquals(wtTarget.length(), fallbackTarget.length())
+                ZipFile(fallbackTarget).use { zf ->
+                    assertTrue(zf.getEntry("library/infrared/TV.ir") != null)
+                }
+            }
+
+            // SecurityException must propagate immediately without trying fallback modes.
+            val secModes = mutableListOf<String>()
+            val secResult = runCatching {
+                openTruncatingOutputStream { mode ->
+                    secModes.add(mode)
+                    throw SecurityException("No write grant")
+                }
+            }
+            assertTrue(secResult.exceptionOrNull() is SecurityException)
+            assertEquals(listOf("wt"), secModes)
         } finally {
             root.deleteRecursively()
         }

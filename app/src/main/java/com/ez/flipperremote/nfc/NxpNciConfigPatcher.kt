@@ -154,7 +154,7 @@ object NxpNciConfigPatcher {
         request.atqaBytes?.takeIf { it.size >= 2 }?.let { atqa ->
             val b0 = atqa[0].toInt() and BYTE_MASK
             val b1 = atqa[1].toInt() and BYTE_MASK
-            // Flipper v4 stores ATQA MSB-first (00 04, 00 44, 03 04, 03 44); v2 & ISO air order are LSB-first (04 00, 44 00).
+            // Flipper v3 and v4 store ATQA MSB-first (00 04, 00 44, 03 04, 03 44); v2 & ISO air order are LSB-first (04 00, 44 00).
             val isMsbFirst = request.atqaIsMsbFirst ?: inferAtqaIsMsbFirst(b0, b1)
             val sddByte = if (isMsbFirst) b1 else b0
             val platformByte = if (isMsbFirst) b0 else b1

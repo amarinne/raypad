@@ -99,7 +99,7 @@ fun AppScaffold(viewModel: MainViewModel) {
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            viewModel.importExternalUri(uri)
+            viewModel.importUriForSubGhzSlot(uri)
         } else {
             viewModel.devices.clearPendingSubGhzSlotImport()
         }

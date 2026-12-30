@@ -95,6 +95,48 @@ class CatalogAndPadUxTest {
         assertEquals(AppIcons.RadioButtonChecked, iconForSignal("Preview"))
     }
 
+    /** Names from the bundled catalog whose letters contain an unrelated key word. */
+    @Test
+    fun iconForSignalIgnoresWordsInsideOtherWords() {
+        for (name in listOf("Record", "Caption", "Voice", "Option", "Position", "Theater", "Pairing", "Windows", "Autoscan", "Decode")) {
+            assertEquals(name, AppIcons.RadioButtonChecked, iconForSignal(name))
+        }
+        assertEquals(AppIcons.Info, iconForSignal("Display"))
+        assertEquals(AppIcons.Info, iconForSignal("Information"))
+        assertEquals(AppIcons.FastRewind, iconForSignal("Rewind"))
+        assertEquals(AppIcons.FastRewind, iconForSignal("Backward"))
+        assertEquals(AppIcons.PlayArrow, iconForSignal("Playback"))
+
+        assertEquals(AppIcons.Eco, iconForSignal("Eco"))
+        assertEquals(AppIcons.AutoAwesome, iconForSignal("Negative_ion"))
+        assertEquals(AppIcons.AutoAwesome, iconForSignal("Ionizer"))
+        assertEquals(AppIcons.AutoAwesome, iconForSignal("Anion"))
+        assertEquals(AppIcons.WbSunny, iconForSignal("Heat_up"))
+        assertEquals(AppIcons.Air, iconForSignal("Wind"))
+        assertEquals(AppIcons.Air, iconForSignal("Airflow"))
+        assertEquals(AppIcons.SwapHoriz, iconForSignal("Oscillate"))
+        assertEquals(AppIcons.AcUnit, iconForSignal("Ice"))
+        assertEquals(AppIcons.ArrowBack, iconForSignal("Go_back"))
+    }
+
+    @Test
+    fun fanOrderedKeysMatchesShortWordsAtTokenStartsOnly() {
+        val signals = listOf(
+            parsed("Windows", "01 00 00 00"),
+            parsed("Scheduled", "02 00 00 00"),
+            parsed("Autoscan", "03 00 00 00"),
+            parsed("LED_Off", "04 00 00 00"),
+            parsed("Wind", "05 00 00 00"),
+            parsed("Oscillate", "06 00 00 00"),
+        )
+        val grouped = RemoteButtonGrouper.group(signals, DeviceCategory.FAN)
+        val orderedNames = fanOrderedKeys(grouped).map { it.name }
+        assertEquals(
+            listOf("Oscillate", "Wind", "LED_Off", "Windows", "Scheduled", "Autoscan"),
+            orderedNames,
+        )
+    }
+
     @Test
     fun tvMoreSheetOmitsSignalsAlreadyPlacedOnMainPad() {
         val power = parsed("Power", "02 00 00 00")

@@ -219,6 +219,18 @@ internal class AcTransmitSerializer(
     }
 }
 
+/** Remembers which inputs were last parsed to the end, so a cancelled parse is done again even if nothing changed since. */
+internal class ParsedInputs<A, B> {
+    @Volatile
+    private var last: Pair<A, B>? = null
+
+    fun matches(a: A, b: B): Boolean = last == Pair(a, b)
+
+    fun record(a: A, b: B) {
+        last = Pair(a, b)
+    }
+}
+
 /**
  * Owns active remote detail, serialized AC transmission/persistence, library item CRUD,
  * Sub-GHz merged groups/templates/shells, and Phone NFC / RFID UI state.
@@ -253,8 +265,7 @@ class DeviceSessionCoordinator(
     private var remoteDetailJob: Job? = null
     private var loadingRemoteItemId: String? = null
     private var nfcRefreshJob: Job? = null
-    private var lastNfcRfidSignature: List<NfcRfidSignatureKey>? = null
-    private var lastNfcRfidFileStamps: Map<String, Pair<Long, Long>>? = null
+    private val nfcRfidParsed = ParsedInputs<List<NfcRfidSignatureKey>, Map<String, Pair<Long, Long>>>()
     private var pendingSubGhzSlotImport: Pair<String, String>? = null
     private var createTemplateBusy: Boolean = false
 
@@ -540,26 +551,35 @@ class DeviceSessionCoordinator(
             }
 
             ItemKind.NFC -> scope.launch {
-                val active = nfc.state.value
-                val isThisActive =
-                    (active is PhoneNfcState.EmulatingRootUid && active.card.id == item.id) ||
-                        (active is PhoneNfcState.EmulatingHce && active.card.id == item.id) ||
-                        nfc.activeRootOverrideCardId() == item.id
-                if (isThisActive) {
-                    stopNfcEmulation()
+                val caps = if (!nfc.capabilities.value.isLoaded) {
+                    nfc.refreshCapabilitiesAsync()
                 } else {
-                    val card = _nfcCards.value.firstOrNull { it.id == item.id }
-                        ?: library.readContent(item)?.let { text ->
-                            withContext(Dispatchers.Default) {
-                                FlipperNfcCardParser.parse(item.id, item.title, text)
+                    nfc.capabilities.value
+                }
+                when (
+                    val action = resolveQuickNfcAction(
+                        nfcState = nfc.state.value,
+                        capabilities = caps,
+                        activeRootOverrideCardId = nfc.activeRootOverrideCardId(),
+                        hasOfficialSu = hasOfficialSu(),
+                        itemId = item.id,
+                    )
+                ) {
+                    QuickNfcAction.STOP -> stopNfcEmulation()
+                    QuickNfcAction.START_ROOT_UID, QuickNfcAction.START_HCE -> {
+                        val card = _nfcCards.value.firstOrNull { it.id == item.id }
+                            ?: library.readContent(item)?.let { text ->
+                                withContext(Dispatchers.Default) {
+                                    FlipperNfcCardParser.parse(item.id, item.title, text)
+                                }
                             }
+                        if (card == null) {
+                            emitError("Could not parse NFC card ${item.title}")
+                        } else if (action == QuickNfcAction.START_ROOT_UID) {
+                            startRootUid(card)
+                        } else {
+                            startHce(card)
                         }
-                    if (card == null) {
-                        emitError("Could not parse NFC card ${item.title}")
-                    } else if (nfc.capabilities.value.hasSuBinary || hasOfficialSu()) {
-                        startRootUid(card)
-                    } else {
-                        startHce(card)
                     }
                 }
             }
@@ -574,11 +594,10 @@ class DeviceSessionCoordinator(
         }
     }
 
-    fun startSignalHold(signal: IrSignal) {
+    fun startSignalHold(signal: IrSignal): Job =
         ir.startContinuous(scope, signal, onFailure = { err ->
             emitError(err.message ?: "IR transmit failed")
         })
-    }
 
     fun stopSignalHold() {
         ir.stopContinuous()
@@ -1178,13 +1197,11 @@ class DeviceSessionCoordinator(
 
     private fun refreshNfcCards(items: List<SavedItem>) {
         val signature = computeNfcRfidSignature(items)
-        val signatureChanged = signature != lastNfcRfidSignature
-        lastNfcRfidSignature = signature
         val nfcItems = items.filter { it.kind == ItemKind.NFC }
         val rfidItems = items.filter { it.kind == ItemKind.RFID }
         if (nfcItems.isEmpty() && rfidItems.isEmpty()) {
             nfcRefreshJob?.cancel()
-            lastNfcRfidFileStamps = emptyMap()
+            nfcRfidParsed.record(signature, emptyMap())
             _nfcCards.value = emptyList()
             _rfidKeys.value = emptyList()
             return
@@ -1201,7 +1218,7 @@ class DeviceSessionCoordinator(
                     put(item.absolutePath, f.lastModified() to f.length())
                 }
             }
-            if (!signatureChanged && stamps == lastNfcRfidFileStamps) return@launch
+            if (nfcRfidParsed.matches(signature, stamps)) return@launch
             val cards = nfcItems.mapNotNull { item ->
                 if (!isActive) return@launch
                 val text = runCatching { File(item.absolutePath).readText() }.getOrNull() ?: return@mapNotNull null
@@ -1213,7 +1230,7 @@ class DeviceSessionCoordinator(
                 FlipperRfidKeyParser.parse(item.id, item.title, text)
             }
             if (!isActive) return@launch
-            lastNfcRfidFileStamps = stamps
+            nfcRfidParsed.record(signature, stamps)
             _nfcCards.value = cards
             _rfidKeys.value = rfids
         }
@@ -1227,9 +1244,33 @@ class DeviceSessionCoordinator(
         val subtitleDetail: String,
     )
 
+    internal enum class QuickNfcAction {
+        STOP,
+        START_ROOT_UID,
+        START_HCE,
+    }
+
     companion object {
         internal const val UI_PREFS_NAME = "flipper_remote_ui_prefs"
         internal const val KEY_NFC_KEEP_ISO_DEP_SAK = "nfc_keep_iso_dep_sak"
+
+        internal fun resolveQuickNfcAction(
+            nfcState: PhoneNfcState,
+            capabilities: PhoneNfcCapabilities,
+            activeRootOverrideCardId: String?,
+            hasOfficialSu: Boolean,
+            itemId: String,
+        ): QuickNfcAction {
+            val isThisActive =
+                (nfcState is PhoneNfcState.EmulatingRootUid && nfcState.card.id == itemId) ||
+                    (nfcState is PhoneNfcState.EmulatingHce && nfcState.card.id == itemId) ||
+                    activeRootOverrideCardId == itemId
+            return when {
+                isThisActive -> QuickNfcAction.STOP
+                capabilities.hasSuBinary || hasOfficialSu -> QuickNfcAction.START_ROOT_UID
+                else -> QuickNfcAction.START_HCE
+            }
+        }
 
         internal fun shouldDissolveFobGroupOnRemove(group: SubGhzRemoteGroup): Boolean =
             !group.isShell && (group.buttons.size <= 1 || (!group.isExplicitGroup && group.buttons.size <= 2))

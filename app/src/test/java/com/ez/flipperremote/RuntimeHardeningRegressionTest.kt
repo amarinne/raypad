@@ -18,6 +18,7 @@ import com.ez.flipperremote.catalog.RawWaveformSignature
 import com.ez.flipperremote.catalog.ButtonSignalQuery
 import com.ez.flipperremote.catalog.CatalogLookupIndex
 import com.ez.flipperremote.catalog.IrRawWaveformCodec
+import com.ez.flipperremote.flipper.FlipperUsbIrReceiver
 import com.ez.flipperremote.ir.IrBurst
 import com.ez.flipperremote.ir.IrOutputBackend
 import com.ez.flipperremote.ir.IrSignal
@@ -32,15 +33,21 @@ import com.ez.flipperremote.nfc.NfcBroadcastService
 import com.ez.flipperremote.storage.LibraryRepository
 import com.ez.flipperremote.ui.ItemImageBitmapCache
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.CoroutineContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -206,6 +213,19 @@ class RuntimeHardeningRegressionTest {
         FlipperBleIrTransmitter.deductFlowBudget(budget, 20)
         assertEquals(-1, budget.value)
 
+        // The Flipper announces a full buffer only when its own count reaches 0, and it can do so before the write
+        // that emptied it returns. That fresh budget must stay whole, or the two counts never meet at 0 again.
+        budget.value = 244
+        val wrote = runBlocking {
+            FlipperBleIrTransmitter.spendFlowBudget(budget, 244) {
+                assertEquals("Budget must be spent before the write starts", 0, budget.value)
+                budget.value = 1024
+                true
+            }
+        }
+        assertTrue(wrote)
+        assertEquals(1024, budget.value)
+
         val src = File("src/main/java/com/ez/flipperremote/ir/external/FlipperBleIrTransmitter.kt").readText()
         val openIdx = src.indexOf("private suspend fun openSession(")
         val connectHelperIdx = src.indexOf("private fun connectGattLe(")
@@ -213,8 +233,97 @@ class RuntimeHardeningRegressionTest {
         val openBody = src.substring(openIdx, connectHelperIdx)
         assertTrue("openSession must explicitly catch CancellationException during ready.await()", openBody.contains("catch (e: CancellationException)"))
         assertTrue("openSession must close session on CancellationException during configureNotificationsAndFlowControl()", openBody.contains("session.close()\n            throw e"))
+        assertTrue("reusedSession cancellation must close active session", src.contains("closeActiveSessionLocked(sendAppExit = false)\n                    throw e"))
+        assertTrue("pendingRpc must clear by reference identity", src.contains("val pending = commandId to responseDeferred") && src.contains("pendingRpc.compareAndSet(pending, null)"))
+        val writeFlowBody = src.substringAfter("private suspend fun writeFlowControlled(").substringBefore("private suspend fun enableNotifications(")
+        assertTrue("writeFlowControlled must close session on write failure", writeFlowBody.contains("if (!ok) {") && writeFlowBody.contains("close()\n                    return Result.failure(IllegalStateException(\"Flipper Bluetooth write failed\"))"))
         assertFalse("FlipperBleIrTransmitter must not use preview CINNAMON_BUN API", src.contains("CINNAMON_BUN"))
         assertFalse("FlipperBleIrTransmitter must not use preview BluetoothGattConnectionSettings", src.contains("BluetoothGattConnectionSettings"))
+    }
+
+    @Test
+    fun failedNfcSwitchStopsTheHceCardItReplaces() {
+        val src = File("src/main/java/com/ez/flipperremote/nfc/PhoneNfcController.kt").readText()
+        val body = src.substringAfter("private fun failWith(").substringBefore("return Result.failure")
+        val clear = body.indexOf("if (_state.value is PhoneNfcState.EmulatingHce) clearHceBridge()")
+        val replace = body.indexOf("_state.value = PhoneNfcState.Error(")
+        assertTrue("HCE must be cleared while the old state is still known", clear in 0 until replace)
+    }
+
+    @Test
+    fun usbReceiverRestartAlwaysWaitsForTheOldestReader() = runBlocking {
+        // Dispatcher that can hold queued coroutines so J2 is cancelled before it ever dispatches.
+        class PausableDispatcher(private val delegate: CoroutineDispatcher) : CoroutineDispatcher() {
+            private val paused = AtomicBoolean(false)
+            private val queued = Collections.synchronizedList(mutableListOf<Pair<CoroutineContext, Runnable>>())
+
+            fun pause() = paused.set(true)
+
+            fun resume() {
+                paused.set(false)
+                val snapshot = synchronized(queued) {
+                    queued.toList().also { queued.clear() }
+                }
+                for ((ctx, block) in snapshot) {
+                    delegate.dispatch(ctx, block)
+                }
+            }
+
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (paused.get()) {
+                    queued.add(context to block)
+                } else {
+                    delegate.dispatch(context, block)
+                }
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val dispatcher = PausableDispatcher(Dispatchers.Default)
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val j1Started = CompletableDeferred<Unit>()
+        val j1ReleaseGate = CompletableDeferred<Unit>()
+        val j3Opened = CompletableDeferred<Unit>()
+
+        try {
+            val j1 = FlipperUsbIrReceiver.launchReaderSequentially(scope, dispatcher, prevJob = null) {
+                try {
+                    j1Started.complete(Unit)
+                    CompletableDeferred<Unit>().await()
+                } finally {
+                    withContext(NonCancellable) {
+                        j1ReleaseGate.await()
+                        events.add("J1:released")
+                    }
+                }
+            }
+            withTimeout(2_000L) { j1Started.await() }
+
+            // Stop 1 -> Start 2 -> Stop 2 before dispatcher runs J2 -> Start 3.
+            dispatcher.pause()
+            j1.cancel()
+            val j2 = FlipperUsbIrReceiver.launchReaderSequentially(scope, dispatcher, prevJob = j1) {
+                events.add("J2:opened")
+            }
+            j2.cancel()
+            val j3 = FlipperUsbIrReceiver.launchReaderSequentially(scope, dispatcher, prevJob = j2) {
+                events.add("J3:opened")
+                j3Opened.complete(Unit)
+            }
+            dispatcher.resume()
+
+            delay(40L)
+            assertFalse("J3 must wait for J1 even when J2 was cancelled before dispatch", j3Opened.isCompleted)
+            assertEquals(emptyList<String>(), events.toList())
+
+            j1ReleaseGate.complete(Unit)
+            withTimeout(2_000L) { j3Opened.await() }
+            j3.join()
+            assertEquals(listOf("J1:released", "J3:opened"), events.toList())
+        } finally {
+            j1ReleaseGate.complete(Unit)
+            scope.cancel()
+        }
     }
 
     // R5: NfcBroadcastService serialized action queue never drops Stop behind Toggle

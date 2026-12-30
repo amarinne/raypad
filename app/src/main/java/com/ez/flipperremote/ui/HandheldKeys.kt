@@ -25,6 +25,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -58,6 +59,26 @@ import com.ez.flipperremote.ir.IrSignal
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Tracks ownership of the currently active hold-to-repeat key press so releasing an earlier
+ * finger (or a delayed accessibility release) never cancels a newer button's active hold.
+ */
+internal class HoldPressCoordinator {
+    private val nextPressId = AtomicLong(0L)
+    private val activePressId = AtomicLong(0L)
+
+    fun beginPress(): Long {
+        val id = nextPressId.incrementAndGet()
+        activePressId.set(id)
+        return id
+    }
+
+    fun endPress(pressId: Long): Boolean = activePressId.compareAndSet(pressId, 0L)
+}
+
+internal val LocalHoldPressCoordinator = compositionLocalOf { HoldPressCoordinator() }
 
 internal fun Modifier.holdToRepeat(
     key: Any?,
@@ -68,12 +89,14 @@ internal fun Modifier.holdToRepeat(
     val currentOnPressedChange by rememberUpdatedState(onPressedChange)
     val currentOnStartHold by rememberUpdatedState(onStartHold)
     val currentOnStopHold by rememberUpdatedState(onStopHold)
+    val pressCoordinator = LocalHoldPressCoordinator.current
     val a11yScope = rememberCoroutineScope()
     var a11yReleaseJob by remember(key) { mutableStateOf<Job?>(null) }
     var a11yGen by remember(key) { mutableIntStateOf(0) }
     semantics {
         onClick {
             val myGen = ++a11yGen
+            val pressId = pressCoordinator.beginPress()
             a11yReleaseJob?.cancel()
             currentOnPressedChange(true)
             currentOnStartHold()
@@ -83,6 +106,8 @@ internal fun Modifier.holdToRepeat(
                 } finally {
                     if (a11yGen == myGen) {
                         currentOnPressedChange(false)
+                    }
+                    if (pressCoordinator.endPress(pressId)) {
                         currentOnStopHold()
                     }
                 }
@@ -93,6 +118,7 @@ internal fun Modifier.holdToRepeat(
         detectTapGestures(
             onPress = {
                 a11yGen++
+                val pressId = pressCoordinator.beginPress()
                 a11yReleaseJob?.cancel()
                 a11yReleaseJob = null
                 currentOnPressedChange(true)
@@ -101,7 +127,9 @@ internal fun Modifier.holdToRepeat(
                     tryAwaitRelease()
                 } finally {
                     currentOnPressedChange(false)
-                    currentOnStopHold()
+                    if (pressCoordinator.endPress(pressId)) {
+                        currentOnStopHold()
+                    }
                 }
             },
         )

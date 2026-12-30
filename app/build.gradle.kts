@@ -64,8 +64,8 @@ android {
         applicationId = "com.ez.raypad"
         minSdk = 26
         targetSdk = 35
-        versionCode = 103
-        versionName = "1.0.3"
+        versionCode = 104
+        versionName = "1.0.4"
     }
 
     signingConfigs {
@@ -123,6 +123,11 @@ android {
             )
         }
     }
+}
+
+androidComponents {
+    // There is no androidTest source set, but lint still analyzes the empty component on every gate run.
+    beforeVariants { it.androidTest.enable = false }
 }
 
 composeCompiler {

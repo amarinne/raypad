@@ -1,5 +1,6 @@
 package com.ez.flipperremote.ir.external
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
@@ -32,7 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Unified auto-detecting router across all IR transports:
  * 1. Built-in phone IR (`ConsumerIrManager`)
  * 2. Flipper Zero Bluetooth (BLE Serial Protobuf RPC — prioritized over Flipper USB)
- * 3. Flipper Zero USB-C OTG (`ir tx` / `ir tx raw`)
+ * 3. Flipper Zero USB-C OTG (`ir tx` / `ir tx RAW`)
  * 4. USB-C IR dongles (ElkSmart / Tiqiaa bulk OUT)
  * 5. Local Wi-Fi IR hubs (BroadLink RM4 UDP / Tasmota HTTP / ESPHome HTTP)
  * 6. Passive audio-jack / USB-C DAC IR LED dongle (opt-in only, never auto-picked)
@@ -63,14 +64,39 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
     private val refreshRunning = AtomicBoolean(false)
     private val usbReceiverRegistered = AtomicBoolean(false)
     private val usbEventsReceiver = object : BroadcastReceiver() {
+        @SuppressLint("MissingPermission")
         override fun onReceive(ctx: Context, intent: Intent) {
-            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
-                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-                if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
-                    flipperBle.releaseSessionAsync()
-                }
+            val btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            val btDevice = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
             }
-            refreshStatusAsync()
+            val hasBtPerm = flipperBle.hasBluetoothPermission()
+            val btDeviceName = if (hasBtPerm && btDevice != null) {
+                runCatching { btDevice.name }.getOrNull()
+            } else {
+                null
+            }
+            val btDeviceAddress = btDevice?.address
+            val reaction = classifyBroadcastIntent(
+                action = intent.action,
+                expectedUsbPermissionAction = actionUsbIrPermission,
+                bluetoothState = btState,
+                bluetoothDeviceName = btDeviceName,
+                bluetoothDeviceAddress = btDeviceAddress,
+                trackedFlipperAddress = _status.value.flipperBleAddress,
+                hasBluetoothPermission = hasBtPerm,
+            )
+            when (reaction) {
+                BroadcastReaction.IGNORE -> return
+                BroadcastReaction.RELEASE_BLE_AND_REFRESH -> {
+                    flipperBle.releaseSessionAsync()
+                    refreshStatusAsync()
+                }
+                BroadcastReaction.REFRESH -> refreshStatusAsync()
+            }
         }
     }
 
@@ -127,6 +153,9 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
         }
         return transmitDirectTarget(target, st, burst, signal)
     }
+
+    override suspend fun transmitRepeat(burst: IrBurst, fullCodeSignal: IrSignal?): Result<Unit> =
+        transmit(burst, fullCodeSignal)
 
     private suspend fun transmitDirectTarget(
         target: IrOutputMode?,
@@ -306,11 +335,16 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
             addAction(actionUsbIrPermission)
+        }
+        // Bluetooth broadcasts come from the Bluetooth app's UID, which a non-exported receiver never hears.
+        // They are protected, so no other app can send them to this exported receiver.
+        val bluetoothFilter = IntentFilter().apply {
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         }
+        var usbRegistered = false
         runCatching {
             ContextCompat.registerReceiver(
                 appContext,
@@ -318,9 +352,25 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
                 filter,
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
+            usbRegistered = true
+            ContextCompat.registerReceiver(
+                appContext,
+                usbEventsReceiver,
+                bluetoothFilter,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
         }.onFailure {
+            if (usbRegistered) {
+                runCatching { appContext.unregisterReceiver(usbEventsReceiver) }
+            }
             usbReceiverRegistered.set(false)
         }
+    }
+
+    internal enum class BroadcastReaction {
+        IGNORE,
+        REFRESH,
+        RELEASE_BLE_AND_REFRESH,
     }
 
     companion object {
@@ -331,6 +381,46 @@ class ExternalIrRouter(context: Context) : IrOutputBackend, Closeable {
         private const val KEY_WIFI_HOST = "wifi_host"
         private const val KEY_WIFI_MAC = "wifi_mac"
         private const val KEY_WIFI_DEV_TYPE = "wifi_dev_type"
+
+        internal fun classifyBroadcastIntent(
+            action: String?,
+            expectedUsbPermissionAction: String,
+            bluetoothState: Int = BluetoothAdapter.ERROR,
+            bluetoothDeviceName: String? = null,
+            bluetoothDeviceAddress: String? = null,
+            trackedFlipperAddress: String? = null,
+            hasBluetoothPermission: Boolean = true,
+        ): BroadcastReaction = when (action) {
+            UsbManager.ACTION_USB_DEVICE_ATTACHED,
+            UsbManager.ACTION_USB_DEVICE_DETACHED,
+            expectedUsbPermissionAction,
+            -> BroadcastReaction.REFRESH
+
+            BluetoothAdapter.ACTION_STATE_CHANGED -> when (bluetoothState) {
+                BluetoothAdapter.STATE_OFF,
+                BluetoothAdapter.STATE_TURNING_OFF,
+                -> BroadcastReaction.RELEASE_BLE_AND_REFRESH
+
+                BluetoothAdapter.STATE_ON -> BroadcastReaction.REFRESH
+                else -> BroadcastReaction.IGNORE
+            }
+
+            BluetoothDevice.ACTION_ACL_CONNECTED,
+            BluetoothDevice.ACTION_ACL_DISCONNECTED,
+            BluetoothDevice.ACTION_BOND_STATE_CHANGED,
+            -> when {
+                !hasBluetoothPermission -> BroadcastReaction.IGNORE
+                trackedFlipperAddress != null &&
+                    bluetoothDeviceAddress != null &&
+                    bluetoothDeviceAddress.equals(trackedFlipperAddress, ignoreCase = true) ->
+                    BroadcastReaction.REFRESH
+                bluetoothDeviceName.isNullOrBlank() -> BroadcastReaction.REFRESH
+                FlipperBleIrTransmitter.isFlipperDeviceName(bluetoothDeviceName) -> BroadcastReaction.REFRESH
+                else -> BroadcastReaction.IGNORE
+            }
+
+            else -> BroadcastReaction.IGNORE
+        }
 
         internal fun createInitialLoadingStatus(
             selectedMode: IrOutputMode,

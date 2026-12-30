@@ -459,6 +459,19 @@ class PhoneNfcEngineTest {
         val parsedV4 = FlipperNfcCardParser.parse("nfc/v4.nfc", "V4", v4Desfire)!!
         assertEquals("03 04", parsedV4.atqaHex)
 
+        // Version 3 is already MSB-first: firmware swaps ATQA for every version above 2.
+        for (version in listOf(3, 4)) {
+            val classic = """
+                Filetype: Flipper NFC device
+                Version: $version
+                Device type: Mifare Classic
+                UID: 04 11 22 33
+                ATQA: 00 04
+                SAK: 08
+            """.trimIndent()
+            assertEquals("00 04", FlipperNfcCardParser.parse("nfc/c.nfc", "C", classic)!!.atqaHex)
+        }
+
         // MIFARE Classic 4K: blocks < 128 have 4-block sectors (trailer % 4 == 3),
         // blocks >= 128 have 16-block sectors (trailer (num - 128) % 16 == 15).
         assertTrue(FlipperNfcCardParser.isMifareClassicTrailerBlock(3))

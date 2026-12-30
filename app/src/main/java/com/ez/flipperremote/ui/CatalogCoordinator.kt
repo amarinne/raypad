@@ -7,6 +7,7 @@ import com.ez.flipperremote.ac.AcState
 import com.ez.flipperremote.ac.StatefulAcEncoder
 import com.ez.flipperremote.catalog.IrdbIndexEngine
 import com.ez.flipperremote.catalog.IrdbRemoteEntry
+import com.ez.flipperremote.ir.IrBurst
 import com.ez.flipperremote.ir.IrFileCodec
 import com.ez.flipperremote.ir.IrPrimarySignalSelector
 import com.ez.flipperremote.ir.IrSignal
@@ -35,6 +36,48 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
+ * Serializes catalog AC preview test transmits while coalescing superseded queued states
+ * and skipping invalidated requests (close, preview switch, or app backgrounding).
+ */
+internal class CoalescingAcTestRunner(
+    private val scope: CoroutineScope,
+    private val isTargetCurrent: (String?) -> Boolean,
+    private val transmit: suspend (IrBurst) -> Result<Unit>,
+    private val onSuccess: (targetKey: String?, family: AcProtocolFamily, state: AcState, isLatest: Boolean) -> Unit,
+    private val onFailure: (targetKey: String?, error: Throwable, isLatest: Boolean) -> Unit,
+) {
+    private val seq = AtomicLong(0L)
+    private val mutex = Mutex()
+
+    fun invalidate() {
+        seq.incrementAndGet()
+    }
+
+    fun submit(
+        family: AcProtocolFamily,
+        state: AcState,
+        targetKey: String?,
+    ): Job {
+        val reqId = seq.incrementAndGet()
+        return scope.launch {
+            mutex.withLock {
+                if (seq.get() != reqId) return@withLock
+                if (!isTargetCurrent(targetKey)) return@withLock
+                val burst = StatefulAcEncoder.encode(family, state)
+                transmit(burst).fold(
+                    onSuccess = {
+                        onSuccess(targetKey, family, state, seq.get() == reqId)
+                    },
+                    onFailure = { err ->
+                        onFailure(targetKey, err, seq.get() == reqId)
+                    },
+                )
+            }
+        }
+    }
+}
+
+/**
  * Owns multi-catalog browsing, search, preview, offline pack caching, and home search suggestions.
  */
 @Stable
@@ -53,10 +96,49 @@ class CatalogCoordinator(
 
     private val quickBlastSeq = AtomicLong(0L)
     private val previewSeq = AtomicLong(0L)
-    private val acTestSeq = AtomicLong(0L)
-    private val acTestMutex = Mutex()
+    private val autoBlastGen = AtomicLong(0L)
     private val saveBusy = AtomicBoolean(false)
     private var lastConfirmedPreviewAcState: AcState? = null
+    private val acTestRunner = CoalescingAcTestRunner(
+        scope = scope,
+        isTargetCurrent = { targetKey ->
+            targetKey == null || _irdbUi.value.previewEntry?.uniqueKey == targetKey
+        },
+        transmit = { burst -> ir.transmitBurstDirect(burst) },
+        onSuccess = { targetKey, family, state, isLatest ->
+            lastConfirmedPreviewAcState = state
+            val snapshot = StatefulAcEncoder.exportSnapshotIrFile(family, state)
+            _irdbUi.update { cur ->
+                if (targetKey != null && cur.previewEntry?.uniqueKey != targetKey) {
+                    cur
+                } else if (isLatest) {
+                    cur.copy(
+                        previewAcState = state,
+                        previewRawContent = snapshot,
+                        previewIrPulseTick = cur.previewIrPulseTick + 1,
+                    )
+                } else {
+                    cur.copy(
+                        previewRawContent = snapshot,
+                        previewIrPulseTick = cur.previewIrPulseTick + 1,
+                    )
+                }
+            }
+        },
+        onFailure = { targetKey, err, isLatest ->
+            val fallback = lastConfirmedPreviewAcState
+            if (fallback != null && isLatest) {
+                _irdbUi.update { cur ->
+                    if (targetKey != null && cur.previewEntry?.uniqueKey != targetKey) {
+                        cur
+                    } else {
+                        cur.copy(previewAcState = fallback)
+                    }
+                }
+            }
+            emitError(err.message ?: "No IR output available")
+        },
+    )
     private var initJob: Job? = null
     private var sourceJob: Job? = null
     private var irdbSearchJob: Job? = null
@@ -121,15 +203,27 @@ class CatalogCoordinator(
         openEntryJob = null
     }
 
+    internal fun onAppBackgrounded() {
+        autoBlastGen.incrementAndGet()
+        quickBlastSeq.incrementAndGet()
+        quickBlastJob?.cancel()
+        quickBlastJob = null
+        acTestRunner.invalidate()
+        _irdbUi.update { cur ->
+            if (cur.quickBlastingKey != null) cur.copy(quickBlastingKey = null) else cur
+        }
+    }
+
     internal fun onLeaveFindRemote() {
         ir.stopContinuous()
         openEntryJob?.cancel()
         openEntryJob = null
+        autoBlastGen.incrementAndGet()
         quickBlastSeq.incrementAndGet()
         quickBlastJob?.cancel()
         quickBlastJob = null
         previewSeq.incrementAndGet()
-        acTestSeq.incrementAndGet()
+        acTestRunner.invalidate()
         previewJob?.cancel()
         previewJob = null
         _irdbUi.update { cur ->
@@ -148,7 +242,7 @@ class CatalogCoordinator(
         openEntryJob?.cancel()
         openEntryJob = null
         previewSeq.incrementAndGet()
-        acTestSeq.incrementAndGet()
+        acTestRunner.invalidate()
         previewJob?.cancel()
         previewJob = null
         if (initialQuery != null) {
@@ -577,7 +671,8 @@ class CatalogCoordinator(
     ) {
         ir.stopContinuous()
         val seq = previewSeq.incrementAndGet()
-        acTestSeq.incrementAndGet()
+        val blastGen = autoBlastGen.get()
+        acTestRunner.invalidate()
         previewJob?.cancel()
         previewJob = scope.launch {
             val list = _irdbUi.value.results
@@ -620,7 +715,16 @@ class CatalogCoordinator(
                                 )
                             }
                         }
-                        if (autoBlastPrimary && previewSeq.get() == seq && _irdbUi.value.previewEntry?.uniqueKey == entry.uniqueKey) {
+                        if (shouldRunCatalogAutoBlast(
+                                autoBlastRequested = autoBlastPrimary,
+                                capturedBlastGen = blastGen,
+                                currentBlastGen = autoBlastGen.get(),
+                                capturedPreviewSeq = seq,
+                                currentPreviewSeq = previewSeq.get(),
+                                currentPreviewKey = _irdbUi.value.previewEntry?.uniqueKey,
+                                entryKey = entry.uniqueKey,
+                            )
+                        ) {
                             if (family != null) {
                                 blastStatefulAcTest(family, power = true)
                             } else {
@@ -737,57 +841,14 @@ class CatalogCoordinator(
         state: AcState,
         targetKey: String?,
     ) {
-        val reqId = acTestSeq.incrementAndGet()
-        scope.launch {
-            acTestMutex.withLock {
-                if (targetKey != null && _irdbUi.value.previewEntry?.uniqueKey != targetKey) {
-                    return@withLock
-                }
-                val burst = StatefulAcEncoder.encode(family, state)
-                ir.transmitBurstDirect(burst).fold(
-                    onSuccess = {
-                        lastConfirmedPreviewAcState = state
-                        val snapshot = StatefulAcEncoder.exportSnapshotIrFile(family, state)
-                        val isLatest = acTestSeq.get() == reqId
-                        _irdbUi.update { cur ->
-                            if (targetKey != null && cur.previewEntry?.uniqueKey != targetKey) {
-                                cur
-                            } else if (isLatest) {
-                                cur.copy(
-                                    previewAcState = state,
-                                    previewRawContent = snapshot,
-                                    previewIrPulseTick = cur.previewIrPulseTick + 1,
-                                )
-                            } else {
-                                cur.copy(
-                                    previewRawContent = snapshot,
-                                    previewIrPulseTick = cur.previewIrPulseTick + 1,
-                                )
-                            }
-                        }
-                    },
-                    onFailure = { err ->
-                        val fallback = lastConfirmedPreviewAcState
-                        if (fallback != null && acTestSeq.get() == reqId) {
-                            _irdbUi.update { cur ->
-                                if (targetKey != null && cur.previewEntry?.uniqueKey != targetKey) {
-                                    cur
-                                } else {
-                                    cur.copy(previewAcState = fallback)
-                                }
-                            }
-                        }
-                        emitError(err.message ?: "No IR output available")
-                    },
-                )
-            }
-        }
+        acTestRunner.submit(family = family, state = state, targetKey = targetKey)
     }
 
     fun closeIrdbPreview() {
         ir.stopContinuous()
+        autoBlastGen.incrementAndGet()
         previewSeq.incrementAndGet()
-        acTestSeq.incrementAndGet()
+        acTestRunner.invalidate()
         previewJob?.cancel()
         previewJob = null
         openEntryJob?.cancel()
@@ -896,5 +957,20 @@ class CatalogCoordinator(
         packDownloadJob?.cancel()
         packDownloadJob = null
         _irdbUi.update { it.copy(packProgress = null) }
+    }
+
+    companion object {
+        internal fun shouldRunCatalogAutoBlast(
+            autoBlastRequested: Boolean,
+            capturedBlastGen: Long,
+            currentBlastGen: Long,
+            capturedPreviewSeq: Long,
+            currentPreviewSeq: Long,
+            currentPreviewKey: String?,
+            entryKey: String,
+        ): Boolean = autoBlastRequested &&
+            capturedBlastGen == currentBlastGen &&
+            capturedPreviewSeq == currentPreviewSeq &&
+            currentPreviewKey == entryKey
     }
 }

@@ -19,7 +19,8 @@ private const val MIFARE_4K_LARGE_SECTOR_SIZE = 16
 private const val MIFARE_4K_LARGE_SECTOR_TRAILER = 15
 private const val FIRST_MIFARE_USER_BLOCK = 4
 private const val MIN_UID_LEN = 4
-private const val FLIPPER_NFC_V4 = 4
+/** Flipper stores ATQA LSB-first up to this file version and MSB-first after it. */
+private const val LAST_LSB_ATQA_VERSION = 2
 
 object FlipperNfcCardParser {
     private val HEX_UPPER = charArrayOf(
@@ -99,7 +100,7 @@ object FlipperNfcCardParser {
         val deviceType = rawDeviceType?.ifEmpty { null } ?: "ISO14443-3A"
         val atqaHex = rawAtqa?.let { raw ->
             val parsed = parseHexBytes(raw, 0, raw.length, false)
-            val normalized = if (parsed.size == 2 && fileVersion != null && fileVersion < FLIPPER_NFC_V4) {
+            val normalized = if (parsed.size == 2 && fileVersion != null && fileVersion <= LAST_LSB_ATQA_VERSION) {
                 byteArrayOf(parsed[1], parsed[0])
             } else {
                 parsed

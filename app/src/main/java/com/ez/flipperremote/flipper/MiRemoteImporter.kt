@@ -26,7 +26,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Immutable
 data class MiRemotePresetRecord(
@@ -98,7 +98,9 @@ class MiRemoteImporter(private val context: Context) {
                 return@withLock Result.failure(IllegalStateException("Mi Remote not installed"))
             }
 
-            val stageDir = File(context.cacheDir, "mi_remote_import_${UUID.randomUUID()}")
+            RootNfcUidController.cleanupStaleStageDirs(context.cacheDir, STAGE_DIR_PREFIX)
+            val stageDir = File(context.cacheDir, "$STAGE_DIR_PREFIX${UUID.randomUUID()}")
+            val scriptAbandoned = AtomicBoolean(false)
             try {
                 if (!stageDir.mkdirs() && !stageDir.isDirectory) {
                     return@withLock Result.failure(IllegalStateException("Could not create Mi Remote staging directory"))
@@ -106,7 +108,14 @@ class MiRemoteImporter(private val context: Context) {
                 val uid = android.os.Process.myUid()
                 val script = buildRootCopyScript(stageDirPath = stageDir.absolutePath, uid = uid)
 
-                val copyResult = runSuScript(script)
+                val copyResult = runSuScript(script) {
+                    scriptAbandoned.set(true)
+                    runCatching {
+                        if (stageDir.isDirectory) {
+                            File(stageDir, RootNfcUidController.STAGE_CANCEL_MARKER).writeText("cancelled\n")
+                        }
+                    }
+                }
                 if (copyResult.isFailure) {
                     return@withLock Result.failure(
                         copyResult.exceptionOrNull() ?: IllegalStateException("Root copy failed")
@@ -177,7 +186,10 @@ class MiRemoteImporter(private val context: Context) {
             } catch (t: Throwable) {
                 Result.failure(t)
             } finally {
-                runCatching { stageDir.deleteRecursively() }
+                // Leave abandoned stage dirs for the root script's EXIT trap (or stale sweep) instead of deleting under it.
+                if (!scriptAbandoned.get()) {
+                    runCatching { stageDir.deleteRecursively() }
+                }
             }
         }
     }
@@ -223,7 +235,7 @@ class MiRemoteImporter(private val context: Context) {
         return null
     }
 
-    private suspend fun runSuScript(script: String): Result<String> =
+    private suspend fun runSuScript(script: String, onAbandoned: () -> Unit): Result<String> =
         RootNfcUidController.executeSuScript(
             scriptDir = context.cacheDir,
             scriptPrefix = "import_mi_remote_",
@@ -231,10 +243,12 @@ class MiRemoteImporter(private val context: Context) {
             timeoutSec = ROOT_TIMEOUT_SEC,
             failurePrefix = "Mi Remote import failed",
             timeoutMessage = "Mi Remote import timed out",
+            onAbandoned = onAbandoned,
         )
 
     companion object {
         private const val TAG = "MiRemoteImporter"
+        private const val STAGE_DIR_PREFIX = "mi_remote_import_"
         const val MI_REMOTE_PACKAGE = "com.duokan.phone.remotecontroller"
         private const val ROOT_TIMEOUT_SEC = 30L
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -244,8 +258,8 @@ class MiRemoteImporter(private val context: Context) {
             return buildString {
                 appendLine("set -e")
                 RootNfcUidController.appendGlobalMountNamespacePrelude(this)
+                RootNfcUidController.appendStageCancelGuard(this, stageDirPath)
                 appendLine("""SRC="/data/user/$userId/$MI_REMOTE_PACKAGE/databases/ir_data"""")
-                appendLine("""DST="$stageDirPath"""")
                 appendLine("""DB="${'$'}DST/ir_data.db"""")
                 appendLine("""if [ ! -f "${'$'}SRC" ]; then""")
                 appendLine("""  SRC="/data_mirror/data_ce/null/$userId/$MI_REMOTE_PACKAGE/databases/ir_data"""")
@@ -259,16 +273,20 @@ class MiRemoteImporter(private val context: Context) {
                 appendLine("""  echo "Mi Remote database not found" >&2""")
                 appendLine("  exit 1")
                 appendLine("fi")
+                appendLine("""if [ -f "${'$'}CANCEL" ]; then exit 130; fi""")
                 appendLine("""cp "${'$'}SRC" "${'$'}DB"""")
                 // Copy WAL/journal sidecars, omitting live -shm (SQLite rebuilds -shm cleanly from -wal).
                 appendLine("for ext in -wal -journal; do")
+                appendLine("""  if [ -f "${'$'}CANCEL" ]; then exit 130; fi""")
                 appendLine("""  if [ -f "${'$'}SRC${'$'}ext" ]; then""")
                 appendLine("""    cp "${'$'}SRC${'$'}ext" "${'$'}DB${'$'}ext" 2>/dev/null || true""")
                 appendLine("  fi")
                 appendLine("done")
+                appendLine("""if [ -f "${'$'}CANCEL" ]; then exit 130; fi""")
                 appendLine("""chown -R $uid:$uid "${'$'}DST" 2>/dev/null || true""")
                 appendLine("""chmod -R u+rwX "${'$'}DST" 2>/dev/null || true""")
                 RootNfcUidController.appendPreserveSelinuxContext(this, refVar = "${'$'}DST", targetVar = "${'$'}DST")
+                appendLine("""if [ -f "${'$'}CANCEL" ]; then exit 130; fi""")
             }.trimEnd()
         }
 

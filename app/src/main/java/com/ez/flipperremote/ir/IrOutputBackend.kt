@@ -24,4 +24,10 @@ interface IrOutputBackend {
 
     /** Sends an encoded IR burst (and optional original parsed signal) over the active external transport. */
     suspend fun transmit(burst: IrBurst, signal: IrSignal? = null): Result<Unit>
+
+    /**
+     * Sends the next burst of a held key. [fullCodeSignal] is set when [burst] is the same complete code as the first
+     * press, so a transport that keeps that code loaded can send it again without another upload.
+     */
+    suspend fun transmitRepeat(burst: IrBurst, fullCodeSignal: IrSignal?): Result<Unit> = transmit(burst, null)
 }

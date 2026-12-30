@@ -122,6 +122,71 @@ class IrSignalMatcherTest {
         assertEquals(1, IrFileCodec.parse(espIr).size)
     }
 
+    /** SmartIR hub recordings must decode to the durations that the same hub format sends. */
+    @Test
+    fun smartIrBroadlinkTimingsMatchTheProtocolAndTheHubEncoder() {
+        val pulses = intArrayOf(3500, 1740, 435, 435, 435, 1300, 435, 435, 435, 435, 435, 10000)
+        val packet = com.ez.flipperremote.ir.external.BroadLinkProtocol.encodeIrData(pulses)
+        val decoded = SmartIrConverter.decodeBroadlinkBase64(java.util.Base64.getEncoder().encodeToString(packet))!!
+        for (i in pulses.indices) {
+            assertEquals("Pulse $i must survive a hub round trip", pulses[i].toDouble(), decoded[i].toDouble(), 16.0)
+        }
+
+        val philips = """{"supportedController":"Broadlink","commandsEncoding":"Base64","commands":{"off":"JgAaAB0dOx4cHhweHR4cHhw8HR0dHhweOzsdAA0FAAAAAAAAAAAAAAAAAAA="}}"""
+        val raw = IrFileCodec.parse(SmartIrConverter.convertJsonToFlipperIr(philips).getOrThrow()).single() as IrSignal.Raw
+        // 0x1D ticks is one RC5 half bit, nominally 889 us.
+        assertEquals(883, raw.data.split(' ').first().toInt())
+    }
+
+    @Test
+    fun repairsRecordingsConvertedWithTheOldTickAndLeavesOthersAlone() {
+        val ticks = listOf(116, 55, 14, 14, 14, 43, 14, 14, 14, 14, 14, 328)
+        fun file(header: String, tickUs: Double) = "Filetype: IR signals file\nVersion: 1\n# $header\n#\nname: off\ntype: raw\n" +
+            "frequency: 38000\nduty_cycle: 0.330000\ndata: ${ticks.joinToString(" ") { Math.round(it * tickUs).toString() }}\n"
+        val old = file("Converted from SmartIR (Panasonic CS (#1020))", 269.0 / 8.192)
+        val fixed = file("Converted from SmartIR: (Panasonic CS (#1020))", 8192.0 / 269.0)
+        assertEquals(fixed, SmartIrConverter.repairLegacyTiming(old))
+        assertEquals("Repair must run once", fixed, SmartIrConverter.repairLegacyTiming(fixed))
+
+        val espHome = old.replace(Regex("data: .*"), "data: 8991 4546 553 578 553 1709 553 578 552 579 553 1709")
+        assertEquals("ESPHome recordings hold real microseconds", espHome, SmartIrConverter.repairLegacyTiming(espHome))
+        val userFile = old.replace("# Converted from SmartIR (", "# Living room (")
+        assertEquals(userFile, SmartIrConverter.repairLegacyTiming(userFile))
+        val lateHeader = "# " + "x".repeat(600) + "\n" + old
+        assertEquals("Header beyond scan window must be ignored", lateHeader, SmartIrConverter.repairLegacyTiming(lateHeader))
+
+        val cached = java.io.File.createTempFile("smartir", ".ir").apply { writeText(old); deleteOnExit() }
+        assertEquals(fixed, com.ez.flipperremote.catalog.IrdbRepository.readCachedIr(cached))
+        assertEquals("The cache must be stored back corrected", fixed, cached.readText())
+
+        val tmpLib = java.nio.file.Files.createTempDirectory("smartir-lib-").toFile()
+        try {
+            val irFolder = com.ez.flipperremote.model.ItemKind.IR.folder
+            val irDir = java.io.File(tmpLib, "library/$irFolder").apply { mkdirs() }
+            val reloadFile = java.io.File(irDir, "LegacyReload.ir").apply { writeText(old) }
+            val repo = com.ez.flipperremote.storage.LibraryRepository.createForDirectory(tmpLib)
+            kotlinx.coroutines.runBlocking {
+                repo.reload()
+                val loaded = repo.items.value.single { it.fileName == "LegacyReload.ir" }
+                assertEquals("reload() must repair saved SmartIR files on disk", fixed, reloadFile.readText())
+                assertEquals(fixed, repo.readContent(loaded))
+
+                // Cold widget readContent() before reload() must also repair and persist once on disk.
+                val coldFile = java.io.File(irDir, "LegacyCold.ir").apply { writeText(old) }
+                val coldItem = loaded.copy(
+                    id = "$irFolder/LegacyCold.ir",
+                    title = "LegacyCold",
+                    fileName = "LegacyCold.ir",
+                    absolutePath = coldFile.absolutePath,
+                )
+                assertEquals(fixed, repo.readContent(coldItem))
+                assertEquals("readContent() must persist repaired SmartIR file on disk", fixed, coldFile.readText())
+            }
+        } finally {
+            tmpLib.deleteRecursively()
+        }
+    }
+
     @Test
     fun parsesFlipperUsbCliIrRxOutputFormats() {
         val parser = FlipperCliIrParser()

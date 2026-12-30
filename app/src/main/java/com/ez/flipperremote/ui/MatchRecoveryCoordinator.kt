@@ -37,6 +37,114 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
+ * Owns the recovery scanner's auto-scan loop and manual command/address/protocol controls.
+ * Any manual scanner interaction (protocol, address, slider/step command, or single blast)
+ * stops auto-scan immediately so the automatic loop never fights or skips past the user's hand.
+ */
+internal class RecoveryAutoScanDriver(
+    private val scope: CoroutineScope,
+    private val recoveryUi: MutableStateFlow<RecoveryUiState>,
+    private val transmitOnce: suspend (IrSignal, Boolean) -> Result<Unit>,
+    private val onRefreshSiblings: (debounceMs: Long) -> Unit,
+    private val onError: (String) -> Unit,
+    private val stepDelayMs: Long = 850L,
+) {
+    private val autoScanSessionGen = AtomicLong(0L)
+    private var autoScanJob: Job? = null
+
+    fun setProtocol(protocol: IrScanProtocol) {
+        stop()
+        recoveryUi.update {
+            it.copy(
+                protocol = protocol,
+                addressInput = protocol.defaultAddress,
+                currentCommand = it.currentCommand.coerceIn(0, protocol.maxCommand),
+            )
+        }
+        onRefreshSiblings(0L)
+    }
+
+    fun setAddress(addr: String) {
+        stop()
+        recoveryUi.update { it.copy(addressInput = addr) }
+        onRefreshSiblings(100L)
+    }
+
+    fun setCommand(code: Int, blastNow: Boolean = false) {
+        stop()
+        val ui = recoveryUi.value
+        val next = code.coerceIn(0, ui.protocol.maxCommand)
+        recoveryUi.update { it.copy(currentCommand = next) }
+        if (blastNow) blastCurrent()
+    }
+
+    fun stepCommand(delta: Int, blastNow: Boolean = true) {
+        setCommand(recoveryUi.value.currentCommand + delta, blastNow = blastNow)
+    }
+
+    fun blastCurrent() {
+        stop()
+        val ui = recoveryUi.value
+        val sig = IrRecoveryEngine.buildScanSignal(ui.protocol, ui.addressInput, ui.currentCommand)
+        scope.launch {
+            transmitOnce(sig, true).onFailure { onError(it.message ?: "IR transmit failed") }
+        }
+    }
+
+    fun toggle() {
+        if (recoveryUi.value.isAutoScanning) {
+            stop()
+            return
+        }
+        autoScanJob?.cancel()
+        val sessionId = autoScanSessionGen.incrementAndGet()
+        recoveryUi.update { it.copy(isAutoScanning = true) }
+        autoScanJob = scope.launch {
+            while (isActive && autoScanSessionGen.get() == sessionId) {
+                val ui = recoveryUi.value
+                if (!ui.isAutoScanning) break
+                val sig = IrRecoveryEngine.buildScanSignal(ui.protocol, ui.addressInput, ui.currentCommand)
+                val tx = transmitOnce(sig, false)
+                if (tx.isFailure) {
+                    if (autoScanSessionGen.get() == sessionId) {
+                        recoveryUi.update { it.copy(isAutoScanning = false) }
+                        onError(tx.exceptionOrNull()?.message ?: "IR transmit failed")
+                    }
+                    break
+                }
+                delay(stepDelayMs)
+                if (!isActive || autoScanSessionGen.get() != sessionId) break
+                var stopNow = false
+                recoveryUi.update { cur ->
+                    if (!cur.isAutoScanning) {
+                        stopNow = true
+                        return@update cur
+                    }
+                    val next = cur.currentCommand + 1
+                    if (next > cur.protocol.maxCommand) {
+                        stopNow = true
+                        cur.copy(isAutoScanning = false)
+                    } else {
+                        cur.copy(currentCommand = next)
+                    }
+                }
+                if (stopNow) break
+            }
+            if (autoScanSessionGen.get() == sessionId) {
+                autoScanJob = null
+            }
+        }
+    }
+
+    fun stop() {
+        autoScanSessionGen.incrementAndGet()
+        autoScanJob?.cancel()
+        autoScanJob = null
+        recoveryUi.update { if (it.isAutoScanning) it.copy(isAutoScanning = false) else it }
+    }
+}
+
+/**
  * Owns Signal Matcher ("Identify a Remote"), Button Signal Pivot, Flipper USB-C live capture,
  * and Remote Recovery (Siblings, Code Scanner + AutoScan, and Button Composer).
  */
@@ -61,7 +169,6 @@ class MatchRecoveryCoordinator(
     private val usbIr get() = app.flipperUsbIrReceiver
 
     private val draftIdGen = AtomicLong(1L)
-    private val autoScanSessionGen = AtomicLong(0L)
     private val matchGen = AtomicLong(0L)
     private val usbCaptureSessionGen = AtomicLong(0L)
     private val matchPreviewSeq = AtomicLong(0L)
@@ -71,7 +178,6 @@ class MatchRecoveryCoordinator(
     private var identifyInitJob: Job? = null
     private var matchLoadJob: Job? = null
     private var matchPreviewJob: Job? = null
-    private var autoScanJob: Job? = null
     private var openRecoveryJob: Job? = null
     private var recoverySiblingJob: Job? = null
     private var siblingLoadJob: Job? = null
@@ -89,9 +195,23 @@ class MatchRecoveryCoordinator(
     private val _recoveryUi = MutableStateFlow(RecoveryUiState())
     val recoveryUi: StateFlow<RecoveryUiState> = _recoveryUi.asStateFlow()
 
+    private val autoScanDriver = RecoveryAutoScanDriver(
+        scope = scope,
+        recoveryUi = _recoveryUi,
+        transmitOnce = { sig, haptic -> ir.transmitOnce(sig, haptic = haptic) },
+        onRefreshSiblings = ::refreshRecoverySiblings,
+        onError = emitError,
+    )
+
     internal fun stopUsbCapture() {
         usbCaptureSessionGen.incrementAndGet()
         usbIr.stopListening()
+    }
+
+    internal fun stopUsbCaptureIfListening() {
+        if (shouldStopUsbCaptureOnStop(usbIr.state.value)) {
+            stopUsbCapture()
+        }
     }
 
     internal fun onLeaveIdentifyRemote() {
@@ -993,20 +1113,11 @@ class MatchRecoveryCoordinator(
     }
 
     fun setRecoveryProtocol(protocol: IrScanProtocol) {
-        stopAutoScan()
-        _recoveryUi.update {
-            it.copy(
-                protocol = protocol,
-                addressInput = protocol.defaultAddress,
-                currentCommand = it.currentCommand.coerceIn(0, protocol.maxCommand),
-            )
-        }
-        refreshRecoverySiblings()
+        autoScanDriver.setProtocol(protocol)
     }
 
     fun setRecoveryAddress(addr: String) {
-        _recoveryUi.update { it.copy(addressInput = addr) }
-        refreshRecoverySiblings(debounceMs = 100L)
+        autoScanDriver.setAddress(addr)
     }
 
     fun refreshRecoverySiblings(debounceMs: Long = 0L) {
@@ -1070,74 +1181,23 @@ class MatchRecoveryCoordinator(
     }
 
     fun setRecoveryCommand(code: Int, blastNow: Boolean = false) {
-        val ui = _recoveryUi.value
-        val next = code.coerceIn(0, ui.protocol.maxCommand)
-        _recoveryUi.update { it.copy(currentCommand = next) }
-        if (blastNow) blastCurrentRecoveryCommand()
+        autoScanDriver.setCommand(code, blastNow = blastNow)
     }
 
     fun stepRecoveryCommand(delta: Int, blastNow: Boolean = true) {
-        setRecoveryCommand(_recoveryUi.value.currentCommand + delta, blastNow = blastNow)
+        autoScanDriver.stepCommand(delta, blastNow = blastNow)
     }
 
     fun blastCurrentRecoveryCommand() {
-        val ui = _recoveryUi.value
-        val sig = IrRecoveryEngine.buildScanSignal(ui.protocol, ui.addressInput, ui.currentCommand)
-        scope.launch {
-            ir.transmitOnce(sig).onFailure { emitError(it.message ?: "IR transmit failed") }
-        }
+        autoScanDriver.blastCurrent()
     }
 
     fun toggleAutoScan() {
-        if (_recoveryUi.value.isAutoScanning) {
-            stopAutoScan()
-            return
-        }
-        autoScanJob?.cancel()
-        val sessionId = autoScanSessionGen.incrementAndGet()
-        _recoveryUi.update { it.copy(isAutoScanning = true) }
-        autoScanJob = scope.launch {
-            while (isActive && autoScanSessionGen.get() == sessionId) {
-                val ui = _recoveryUi.value
-                if (!ui.isAutoScanning) break
-                val sig = IrRecoveryEngine.buildScanSignal(ui.protocol, ui.addressInput, ui.currentCommand)
-                val tx = ir.transmitOnce(sig, haptic = false)
-                if (tx.isFailure) {
-                    if (autoScanSessionGen.get() == sessionId) {
-                        _recoveryUi.update { it.copy(isAutoScanning = false) }
-                        emitError(tx.exceptionOrNull()?.message ?: "IR transmit failed")
-                    }
-                    break
-                }
-                delay(850L)
-                if (!isActive || autoScanSessionGen.get() != sessionId) break
-                var stopNow = false
-                _recoveryUi.update { cur ->
-                    if (!cur.isAutoScanning) {
-                        stopNow = true
-                        return@update cur
-                    }
-                    val next = cur.currentCommand + 1
-                    if (next > cur.protocol.maxCommand) {
-                        stopNow = true
-                        cur.copy(isAutoScanning = false)
-                    } else {
-                        cur.copy(currentCommand = next)
-                    }
-                }
-                if (stopNow) break
-            }
-            if (autoScanSessionGen.get() == sessionId) {
-                autoScanJob = null
-            }
-        }
+        autoScanDriver.toggle()
     }
 
     fun stopAutoScan() {
-        autoScanSessionGen.incrementAndGet()
-        autoScanJob?.cancel()
-        autoScanJob = null
-        _recoveryUi.update { it.copy(isAutoScanning = false) }
+        autoScanDriver.stop()
     }
 
     fun keepCurrentRecoveryCommand(label: String? = null) {
@@ -1251,6 +1311,9 @@ class MatchRecoveryCoordinator(
 
     companion object {
         private val SIGNAL_COUNT_SUFFIX = Regex("""\(\d+ signals?\)$""")
+
+        internal fun shouldStopUsbCaptureOnStop(state: UsbCaptureState): Boolean =
+            state is UsbCaptureState.Listening
 
         internal fun updateCaptureSourceLabel(currentLabel: String, remainingCount: Int): String {
             if (remainingCount <= 0) return "No capture loaded"

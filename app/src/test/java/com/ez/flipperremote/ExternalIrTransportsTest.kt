@@ -154,11 +154,11 @@ class ExternalIrTransportsTest {
             command = "01",
         )
         assertEquals(
-            "ir tx raw F:38000 DC:0.33 9000 4500 560 560",
+            "ir tx RAW F:38000 DC:33 9000 4500 560 560",
             FlipperUsbIrTransmitter.formatCliCommand(dummyBurst, unknownProto),
         )
         assertEquals(
-            "ir tx raw F:38000 DC:0.33 9000 4500 560 560",
+            "ir tx RAW F:38000 DC:33 9000 4500 560 560",
             FlipperUsbIrTransmitter.formatCliCommand(dummyBurst, null),
         )
     }
@@ -239,8 +239,7 @@ class ExternalIrTransportsTest {
         assertEquals(0x00, ir[4].toInt() and 0xFF)
         assertEquals(0x01, ir[5].toInt() and 0xFF)
         assertEquals(0x28, ir[6].toInt() and 0xFF)
-        assertEquals(0x0D, ir[ir.size - 2].toInt() and 0xFF)
-        assertEquals(0x05, ir[ir.size - 1].toInt() and 0xFF)
+        assertEquals("The last space ends the packet", 18, ir[ir.size - 1].toInt() and 0xFF)
 
         val rm4Cmd = BroadLinkProtocol.wrapSendCommand(ir, isRm4 = true)
         val rm3Cmd = BroadLinkProtocol.wrapSendCommand(ir, isRm4 = false)
@@ -430,20 +429,32 @@ class ExternalIrTransportsTest {
 
         val okBurst = IrBurst(38_000, IntArray(512) { 560 })
         val tooLongBurst = IrBurst(38_000, IntArray(513) { 560 })
-        assertNull(FlipperUsbIrTransmitter.validateCliCommand("ir tx raw F:38000 DC:0.33 560", okBurst))
-        assertNotNull(FlipperUsbIrTransmitter.validateCliCommand("ir tx raw F:38000 DC:0.33 560", tooLongBurst))
+        assertNull(FlipperUsbIrTransmitter.validateCliCommand("ir tx RAW F:38000 DC:33 560", okBurst))
+        assertNotNull(FlipperUsbIrTransmitter.validateCliCommand("ir tx RAW F:38000 DC:33 560", tooLongBurst))
 
         // A frame sent twice fits the CLI limit as one copy. Daikin sends three different frames and has no shorter form.
         val on = com.ez.flipperremote.ac.AcState(power = true)
         val mitsubishi = com.ez.flipperremote.ac.StatefulAcEncoder.encode(com.ez.flipperremote.ac.AcProtocolFamily.MITSUBISHI, on)
         val single = FlipperUsbIrTransmitter.fitRawLimit(mitsubishi)
         assertArrayEquals(mitsubishi.patternUs.copyOf(292), single.patternUs)
-        assertNull(FlipperUsbIrTransmitter.validateCliCommand("ir tx raw F:38000 DC:0.33 560", single))
+        assertNull(FlipperUsbIrTransmitter.validateCliCommand("ir tx RAW F:38000 DC:33 560", single))
         val daikin = com.ez.flipperremote.ac.StatefulAcEncoder.encode(com.ez.flipperremote.ac.AcProtocolFamily.DAIKIN, on)
         assertEquals(daikin, FlipperUsbIrTransmitter.fitRawLimit(daikin))
         assertEquals(okBurst, FlipperUsbIrTransmitter.fitRawLimit(okBurst))
 
         assertNotNull(FlipperUsbIrTransmitter.detectCliError("Usage: ir tx <protocol> <address> <command>"))
+        assertEquals(
+            "Wrong arguments.",
+            FlipperUsbIrTransmitter.detectCliError(">: ir tx raw F:38000 DC:0.33 560\r\nWrong arguments.\r\nUsage:\r\n"),
+        )
+        assertEquals(
+            "INFRARED is busy. Exiting.",
+            FlipperUsbIrTransmitter.detectCliError("INFRARED is busy. Exiting.\r\n>: "),
+        )
+        assertEquals(
+            "Other application is running, close it first",
+            FlipperUsbIrTransmitter.detectCliError("Other application is running, close it first\r\n>: "),
+        )
         assertNotNull(FlipperUsbIrTransmitter.detectCliError("Error: invalid argument"))
         assertNotNull(FlipperUsbIrTransmitter.detectCliError("IR transmit failed"))
         assertNull(FlipperUsbIrTransmitter.detectCliError(">: ir tx NEC 0x04 0x08\r\n>: "))
@@ -451,7 +462,142 @@ class ExternalIrTransportsTest {
         // 0x-prefixed or malformed hex must NOT be mangled into invalid parsed CLI args
         val badHexSignal = IrSignal.Parsed("Power", "NEC", "0x04 00 00 00", "ZZ 00 00 00")
         val cmd = FlipperUsbIrTransmitter.formatCliCommand(IrBurst(38_000, intArrayOf(9000, 4500)), badHexSignal)
-        assertTrue("Expected fallback to ir tx raw on malformed hex, got: $cmd", cmd.startsWith("ir tx raw "))
+        assertTrue("Expected fallback to ir tx RAW on malformed hex, got: $cmd", cmd.startsWith("ir tx RAW "))
+    }
+
+    /**
+     * The firmware reads raw sends with `sscanf(str, "RAW F:%9s DC:%9s")` and parses both values as whole decimal
+     * numbers, then rejects a duty cycle of 0 (infrared_cli.c, same in 0.99.1, 1.0.1 and 1.4.3).
+     */
+    @Test
+    fun flipperUsbRawCommandMatchesFirmwareGrammar() {
+        val grammar = Regex("""ir tx RAW F:(\d{1,9}) DC:(\d{1,9})((?: \d+)+)""")
+        val burst = IrBurst(38_000, intArrayOf(9000, 4500, 560, 10000))
+        for ((duty, expected) in listOf("0.330000" to 33, "0.5" to 50, "0.29" to 29, "" to 33, "1.0" to 33)) {
+            val cmd = FlipperUsbIrTransmitter.formatCliCommand(burst, IrSignal.Raw("Key", "38000", duty, ""))
+            val match = grammar.matchEntire(cmd)
+            assertNotNull("Firmware rejects: $cmd", match)
+            assertEquals("38000", match!!.groupValues[1])
+            assertEquals(expected, match.groupValues[2].toInt())
+            assertEquals("9000 4500 560 10000", match.groupValues[3].trim())
+        }
+    }
+
+    /** Models the Flipper shell: two 192-byte pipes, and it stops reading input once its echo has nowhere to go. */
+    private class EchoingShell(private val pipeBytes: Int = 192) {
+        val received = StringBuilder()
+        private val rx = ArrayDeque<Byte>()
+        private var pendingEcho = 0
+
+        private fun run() {
+            while (rx.isNotEmpty() && pendingEcho < pipeBytes) {
+                received.append(rx.removeFirst().toInt().toChar())
+                pendingEcho++
+            }
+        }
+
+        fun write(chunk: ByteArray): Int {
+            run()
+            if (rx.size + chunk.size > pipeBytes) return -1
+            chunk.forEach(rx::addLast)
+            run()
+            return chunk.size
+        }
+
+        fun readEcho(): Int {
+            val echoed = pendingEcho
+            pendingEcho = 0
+            run()
+            return echoed
+        }
+    }
+
+    @Test
+    fun flipperUsbDrainsShellEchoSoLongRawCommandsDoNotStall() {
+        val on = com.ez.flipperremote.ac.AcState(power = true)
+        val burst = com.ez.flipperremote.ac.StatefulAcEncoder.encode(com.ez.flipperremote.ac.AcProtocolFamily.PANASONIC, on)
+        val command = FlipperUsbIrTransmitter.formatCliCommand(burst) + "\r\n"
+        val payload = command.toByteArray()
+
+        val undrained = EchoingShell()
+        val stalledAt = FlipperUsbIrTransmitter.writeDrainingEcho(payload, 64, undrained::write) { 0 }
+        assertTrue("The shell model must stall without echo reads", stalledAt.writtenBytes < payload.size)
+
+        val shell = EchoingShell()
+        val result = FlipperUsbIrTransmitter.writeDrainingEcho(payload, 64, shell::write, shell::readEcho)
+        assertEquals(payload.size, result.writtenBytes)
+        assertTrue("Expected echo bytes to be drained during multi-chunk write", result.drainedBytes > 0)
+        do { val echoed = shell.readEcho() } while (echoed > 0)
+        assertEquals(command, shell.received.toString())
+    }
+
+    @Test
+    fun flipperUsbDoesNotDrainCliReplyAfterCrAndDetectsPromptWithDrainedEcho() {
+        // 61-char command wrapped in "\r\n...\r\n" has length 65 (65 % 64 == 1): chunk 1 ends right on '\r'.
+        val command = "ir tx RAW F:38000 DC:33 9000 4500 560 560 560 560 560 560 560"
+        val payload = "\r\n$command\r\n".toByteArray()
+        assertEquals(65, payload.size)
+
+        val replyBuffer = StringBuilder()
+        var drainCallsAfterCr = 0
+        var crSent = false
+        val result = FlipperUsbIrTransmitter.writeDrainingEcho(
+            payload = payload,
+            maxChunk = 64,
+            write = { chunk ->
+                if (!crSent && chunk.last() == '\r'.code.toByte()) {
+                    crSent = true
+                    replyBuffer.append("Wrong arguments.\r\nUsage:\r\n>: ")
+                }
+                chunk.size
+            },
+            drainEcho = {
+                if (crSent) {
+                    drainCallsAfterCr++
+                    val n = replyBuffer.length
+                    replyBuffer.setLength(0)
+                    n
+                } else {
+                    0
+                }
+            },
+        )
+        assertEquals(payload.size, result.writtenBytes)
+        assertEquals(0, drainCallsAfterCr)
+        assertEquals("Wrong arguments.", FlipperUsbIrTransmitter.detectCliError(replyBuffer.toString()))
+
+        // Multi-chunk prompt completion accounts for echo already drained during writeDrainingEcho.
+        assertTrue(
+            FlipperUsbIrTransmitter.isReplyComplete(
+                reply = " 560 560\r\n>: ",
+                drainedEchoBytes = 1200,
+                commandLength = 1205,
+            ),
+        )
+        // Single-chunk command must not stop on the leading prompt before the command finishes.
+        assertFalse(FlipperUsbIrTransmitter.isReplyComplete("\r\n>: ", drainedEchoBytes = 0, commandLength = 17))
+        assertFalse(FlipperUsbIrTransmitter.isReplyComplete("\r\n>: ir tx NEC 0x4 0x8", drainedEchoBytes = 0, commandLength = 17))
+        assertTrue(FlipperUsbIrTransmitter.isReplyComplete("\r\n>: ir tx NEC 0x4 0x8\r\n>: ", drainedEchoBytes = 0, commandLength = 17))
+    }
+
+    /** Android sends Bluetooth device broadcasts from the Bluetooth app's UID, which non-exported receivers never get. */
+    @Test
+    fun externalRouterReceivesBluetoothBroadcasts() {
+        val src = File("src/main/java/com/ez/flipperremote/ir/external/ExternalIrRouter.kt").readText()
+        val body = src.substringAfter("private fun registerUsbReceiver()").substringBefore("companion object")
+        val registrations = body.split("ContextCompat.registerReceiver(").drop(1).map { it.substringBefore(")") }
+        assertEquals(2, registrations.size)
+        val bluetooth = registrations.single { it.contains("bluetoothFilter") }
+        assertTrue(bluetooth.contains("ContextCompat.RECEIVER_EXPORTED"))
+        val own = registrations.single { !it.contains("bluetoothFilter") }
+        assertTrue("The permission reply must stay private", own.contains("ContextCompat.RECEIVER_NOT_EXPORTED"))
+        val bluetoothActions = body.substringAfter("val bluetoothFilter").substringBefore("runCatching")
+        for (action in listOf("ACTION_STATE_CHANGED", "ACTION_ACL_CONNECTED", "ACTION_ACL_DISCONNECTED", "ACTION_BOND_STATE_CHANGED")) {
+            assertTrue(action, bluetoothActions.contains(action))
+        }
+        assertFalse(bluetoothActions.contains("actionUsbIrPermission"))
+        assertTrue("Partial registration failure must unregister first receiver", body.contains("if (usbRegistered)"))
+        assertTrue("Partial registration failure must call unregisterReceiver", body.contains("unregisterReceiver(usbEventsReceiver)"))
     }
 
     @Test

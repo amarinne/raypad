@@ -17,6 +17,8 @@ import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import com.ez.flipperremote.MainActivity
+import com.ez.flipperremote.monotonicDeadlineNs
+import com.ez.flipperremote.remainingMonotonicMs
 import com.ez.flipperremote.model.DeviceCategory
 import com.ez.flipperremote.storage.ItemImageStore
 import com.ez.flipperremote.ui.drawableRes
@@ -58,7 +60,7 @@ data class WidgetPinConfirmation(
 private data class PendingProviderPin(
     val token: String,
     val existingWidgetIds: Set<Int>,
-    val createdAtMs: Long,
+    val expiresAtNs: Long,
 )
 
 object HomeScreenWidgetPinHelper {
@@ -272,8 +274,7 @@ object HomeScreenWidgetPinHelper {
 
     fun onProviderWidgetsUpdated(provider: ComponentName, appWidgetIds: IntArray) {
         val pending = pendingProviderPins[provider] ?: return
-        val now = System.currentTimeMillis()
-        if (now - pending.createdAtMs > PROVIDER_PIN_TTL_MS) {
+        if (remainingMonotonicMs(pending.expiresAtNs) <= 0L) {
             pendingProviderPins.remove(provider, pending)
             return
         }
@@ -319,7 +320,7 @@ object HomeScreenWidgetPinHelper {
         val providerPin = PendingProviderPin(
             token = token,
             existingWidgetIds = existingSet,
-            createdAtMs = System.currentTimeMillis(),
+            expiresAtNs = monotonicDeadlineNs(PROVIDER_PIN_TTL_MS),
         )
         pendingProviderPins[provider] = providerPin
         onTokenIssued?.invoke(token)
@@ -356,8 +357,8 @@ object HomeScreenWidgetPinHelper {
         }
 
         var confirmed = false
-        val deadlineMs = System.currentTimeMillis() + CONFIRM_TIMEOUT_MS
-        while (System.currentTimeMillis() < deadlineMs) {
+        val deadlineNs = monotonicDeadlineNs(CONFIRM_TIMEOUT_MS)
+        while (true) {
             if (deferred.isCompleted) {
                 confirmed = true
                 break
@@ -367,7 +368,8 @@ object HomeScreenWidgetPinHelper {
                 confirmed = true
                 break
             }
-            val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
+            val remainingMs = remainingMonotonicMs(deadlineNs)
+            if (remainingMs <= 0L) break
             if (withTimeoutOrNull(minOf(CONFIRM_POLL_STEP_MS, remainingMs)) { deferred.await() } != null) {
                 confirmed = true
                 break
@@ -490,8 +492,8 @@ object HomeScreenWidgetPinHelper {
         }
 
         var confirmed = false
-        val deadlineMs = System.currentTimeMillis() + CONFIRM_TIMEOUT_MS
-        while (System.currentTimeMillis() < deadlineMs) {
+        val deadlineNs = monotonicDeadlineNs(CONFIRM_TIMEOUT_MS)
+        while (true) {
             if (deferred.isCompleted) {
                 confirmed = true
                 break
@@ -503,7 +505,8 @@ object HomeScreenWidgetPinHelper {
                 confirmed = true
                 break
             }
-            val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
+            val remainingMs = remainingMonotonicMs(deadlineNs)
+            if (remainingMs <= 0L) break
             if (withTimeoutOrNull(minOf(CONFIRM_POLL_STEP_MS, remainingMs)) { deferred.await() } != null) {
                 confirmed = true
                 break

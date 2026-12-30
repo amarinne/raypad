@@ -20,6 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,6 +36,7 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 data class DetectedFlipperBle(
@@ -62,6 +64,7 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
 
     private val txMutex = Mutex()
     private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sessionEpoch = AtomicLong(0L)
 
     @Volatile
     private var activeSession: BleRpcSession? = null
@@ -69,6 +72,7 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
     @Volatile
     private var lastVerifiedAddress: String? = null
 
+    @Volatile
     private var idleCleanupJob: Job? = null
 
     fun hasBluetoothPermission(): Boolean {
@@ -150,7 +154,9 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
                 IllegalStateException("Pair Flipper Zero in Android Bluetooth settings"),
             )
 
+        sessionEpoch.incrementAndGet()
         txMutex.withLock {
+            sessionEpoch.incrementAndGet()
             idleCleanupJob?.cancel()
             idleCleanupJob = null
 
@@ -159,11 +165,14 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
             }
 
             if (reusedSession != null) {
-                val firstAttempt = runCatching {
+                val firstAttempt = try {
                     transmitOnSession(reusedSession, irPayload)
-                }.getOrElse { err ->
-                    if (err is CancellationException) throw err
-                    Result.failure(err)
+                } catch (e: CancellationException) {
+                    // A cancelled write can leave half a frame on the link, and no idle cleanup is scheduled.
+                    closeActiveSessionLocked(sendAppExit = false)
+                    throw e
+                } catch (t: Throwable) {
+                    Result.failure(t)
                 }
                 if (firstAttempt.isSuccess) {
                     scheduleIdleCleanup()
@@ -203,16 +212,21 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
         idleCleanupJob?.cancel()
         idleCleanupJob = null
         if (activeSession == null) return
+        val releaseEpoch = sessionEpoch.get()
         lifecycleScope.launch {
             txMutex.withLock {
-                closeActiveSessionLocked(sendAppExit = true)
+                if (shouldReleaseSessionForEpoch(releaseEpoch, sessionEpoch.get())) {
+                    closeActiveSessionLocked(sendAppExit = true)
+                }
             }
         }
     }
 
     override fun close() {
+        sessionEpoch.incrementAndGet()
         idleCleanupJob?.cancel()
         idleCleanupJob = null
+        lifecycleScope.cancel()
         val session = activeSession
         activeSession = null
         session?.close()
@@ -220,10 +234,13 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
 
     private fun scheduleIdleCleanup() {
         idleCleanupJob?.cancel()
+        val scheduledEpoch = sessionEpoch.get()
         idleCleanupJob = lifecycleScope.launch {
             delay(IDLE_SESSION_TIMEOUT_MS)
             txMutex.withLock {
-                closeActiveSessionLocked(sendAppExit = true)
+                if (shouldReleaseSessionForEpoch(scheduledEpoch, sessionEpoch.get())) {
+                    closeActiveSessionLocked(sendAppExit = true)
+                }
             }
         }
     }
@@ -714,6 +731,7 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
         private val failInFlight: (String) -> Unit,
     ) : Closeable {
         private val commandCounter = AtomicInteger(0)
+        private val gattReleased = AtomicBoolean(false)
 
         @Volatile
         var infraredAppRunning: Boolean = false
@@ -775,7 +793,8 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
                 return Result.failure(IllegalStateException("Flipper Bluetooth disconnected"))
             }
             val responseDeferred = CompletableDeferred<FlipperRpcResponse>()
-            pendingRpc.set(commandId to responseDeferred)
+            val pending = commandId to responseDeferred
+            pendingRpc.set(pending)
             try {
                 for (msg in messages) {
                     val framed = FlipperBleRpcCodec.frameMessage(msg)
@@ -795,7 +814,7 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
             } catch (t: Throwable) {
                 return Result.failure(t)
             } finally {
-                pendingRpc.compareAndSet(commandId to responseDeferred, null)
+                pendingRpc.compareAndSet(pending, null)
             }
         }
 
@@ -812,6 +831,7 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
                             remainingFlowBudget.first { it != 0 }
                         }
                         if (replenished == null || replenished <= 0 || !isAlive()) {
+                            close()
                             return Result.failure(
                                 IllegalStateException("Flipper Bluetooth buffer timed out"),
                             )
@@ -831,14 +851,18 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
                     budget.coerceAtLeast(1),
                 )
                 val chunk = bytes.copyOfRange(offset, offset + chunkLen)
-                val ok = writeCharacteristic(txChar, chunk)
+                val ok = if (enforceFlowControl) {
+                    spendFlowBudget(remainingFlowBudget, chunkLen) { writeCharacteristic(txChar, chunk) }
+                } else {
+                    writeCharacteristic(txChar, chunk)
+                }
                 if (!ok) {
+                    // Close so a failed write cannot leave remainingFlowBudget desynchronized
+                    // with Flipper's bytes_ready_to_receive on the next tap.
+                    close()
                     return Result.failure(IllegalStateException("Flipper Bluetooth write failed"))
                 }
                 offset += chunkLen
-                if (enforceFlowControl) {
-                    deductFlowBudget(remainingFlowBudget, chunkLen)
-                }
             }
             return Result.success(Unit)
         }
@@ -914,11 +938,18 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
 
         @SuppressLint("MissingPermission")
         override fun close() {
-            if (!closed.compareAndSet(false, true)) return
-            failInFlight("Flipper Bluetooth session closed")
-            appStateChannel.close()
-            runCatching { gatt.disconnect() }
-            runCatching { gatt.close() }
+            closeLink(
+                closed = closed,
+                released = gattReleased,
+                failInFlight = {
+                    failInFlight("Flipper Bluetooth session closed")
+                    appStateChannel.close()
+                },
+                release = {
+                    runCatching { gatt.disconnect() }
+                    runCatching { gatt.close() }
+                },
+            )
         }
     }
 
@@ -951,16 +982,47 @@ class FlipperBleIrTransmitter(context: Context) : Closeable {
         private const val LEGACY_PRESS_HOLD_MS = 180L
         private const val IDLE_SESSION_TIMEOUT_MS = 6_000L
 
+        internal fun shouldReleaseSessionForEpoch(scheduledEpoch: Long, currentEpoch: Long): Boolean =
+            scheduledEpoch == currentEpoch
+
         internal fun isFlipperDeviceName(name: String?): Boolean {
             val trimmed = name?.trim().orEmpty()
             if (trimmed.isEmpty()) return false
             return trimmed.contains("flipper", ignoreCase = true)
         }
 
+        /**
+         * Runs [failInFlight] unless the link already dropped, and always runs [release] once. A link the Flipper
+         * drops itself is already [closed], but its GATT client still counts against Android's limit until released.
+         */
+        internal fun closeLink(
+            closed: AtomicBoolean,
+            released: AtomicBoolean,
+            failInFlight: () -> Unit,
+            release: () -> Unit,
+        ) {
+            if (closed.compareAndSet(false, true)) failInFlight()
+            if (released.compareAndSet(false, true)) release()
+        }
+
         internal fun deductFlowBudget(remainingFlowBudget: MutableStateFlow<Int>, chunkLen: Int) {
             remainingFlowBudget.update { cur ->
                 if (cur < 0) cur else (cur - chunkLen).coerceAtLeast(0)
             }
+        }
+
+        /**
+         * Deducts [chunkLen] before [write], because the Flipper can announce its emptied buffer before the write
+         * returns. Deducting afterwards would shrink that fresh budget, and since the Flipper only announces again
+         * once its own count reaches 0, the next wait would time out.
+         */
+        internal suspend fun spendFlowBudget(
+            remainingFlowBudget: MutableStateFlow<Int>,
+            chunkLen: Int,
+            write: suspend () -> Boolean,
+        ): Boolean {
+            deductFlowBudget(remainingFlowBudget, chunkLen)
+            return write()
         }
 
         internal fun parseOverflowBufferSize(bytes: ByteArray?): Int? {

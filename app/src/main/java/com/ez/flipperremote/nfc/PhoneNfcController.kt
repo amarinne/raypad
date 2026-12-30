@@ -30,6 +30,34 @@ private const val TAG = "PhoneNfcController"
 private const val NFC_RESTART_TIMEOUT_MS = 6_000L
 private const val NFC_RESTART_POLL_MS = 150L
 
+/**
+ * Serializes broadcast notification state reads and notifier updates under one lock so a late HCE tap
+ * or refresh cannot read an active state, stall while Stop clears the notification, and repost it.
+ */
+internal class BroadcastNotificationCoordinator(
+    private val resolveSpec: (stopping: Boolean) -> NfcBroadcastNotificationSpec?,
+    private val applySpec: (NfcBroadcastNotificationSpec?, repostIfActive: Boolean) -> Unit,
+) {
+    private val lock = Any()
+    private var stopping: Boolean = false
+
+    fun sync(stopping: Boolean? = null, repostIfActive: Boolean = false) {
+        synchronized(lock) {
+            if (stopping != null) this.stopping = stopping
+            val spec = resolveSpec(this.stopping)
+            applySpec(spec, repostIfActive)
+        }
+    }
+
+    fun clearStopping() {
+        synchronized(lock) {
+            stopping = false
+        }
+    }
+
+    fun <T> withLock(block: () -> T): T = synchronized(lock) { block() }
+}
+
 class PhoneNfcController(private val context: Context) {
     private val rootController = RootNfcUidController(context)
     private val broadcastNotifier = NfcBroadcastNotifier(context)
@@ -38,6 +66,29 @@ class PhoneNfcController(private val context: Context) {
     private val transitionMutex = Mutex()
     private val hardwareScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val notificationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val notificationCoordinator = BroadcastNotificationCoordinator(
+        resolveSpec = { stopping ->
+            val current = _state.value
+            val rootActive = _capabilities.value.rootOverrideActive || current is PhoneNfcState.EmulatingRootUid
+            val persisted = if (current !is PhoneNfcState.EmulatingRootUid && rootActive) {
+                rootController.peekActiveOverrideCard()
+            } else {
+                null
+            }
+            resolveBroadcastNotificationSpec(
+                nfcState = current,
+                rootOverrideActive = rootActive,
+                stopping = stopping,
+                persistedCard = persisted,
+            )
+        },
+        applySpec = { spec, repostIfActive ->
+            broadcastNotifier.sync(spec)
+            if (repostIfActive && spec != null) {
+                broadcastNotifier.repostIfActive()
+            }
+        },
+    )
 
     @Volatile
     private var activityRef: WeakReference<Activity>? = null
@@ -45,7 +96,7 @@ class PhoneNfcController(private val context: Context) {
     private val _state = MutableStateFlow<PhoneNfcState>(PhoneNfcState.Idle())
     val state: StateFlow<PhoneNfcState> = _state.asStateFlow()
 
-    private val _capabilities = MutableStateFlow(PhoneNfcCapabilities())
+    private val _capabilities = MutableStateFlow(PhoneNfcCapabilities(isLoaded = false))
     val capabilities: StateFlow<PhoneNfcCapabilities> = _capabilities.asStateFlow()
 
     private val _isScanning = MutableStateFlow(false)
@@ -144,33 +195,35 @@ class PhoneNfcController(private val context: Context) {
         broadcastNotifier.currentSessionGeneration()
 
     fun refreshBroadcastNotification() {
-        syncBroadcastNotification(stopping = false)
-        broadcastNotifier.repostIfActive()
+        syncBroadcastNotification(stopping = null, repostIfActive = true)
     }
 
-    fun peekOrphanBroadcastNotificationSpec(): NfcBroadcastNotificationSpec? {
-        val persisted = rootController.peekActiveOverrideCard() ?: return null
-        val spec = resolveBroadcastNotificationSpec(
-            nfcState = _state.value,
-            rootOverrideActive = true,
-            stopping = false,
-            persistedCard = persisted,
-        ) ?: return null
-        broadcastNotifier.recordRecoveredSpec(spec)
-        return spec
-    }
+    fun peekOrphanBroadcastNotificationSpec(): NfcBroadcastNotificationSpec? =
+        notificationCoordinator.withLock {
+            val persisted = rootController.peekActiveOverrideCard() ?: return@withLock null
+            val spec = resolveBroadcastNotificationSpec(
+                nfcState = _state.value,
+                rootOverrideActive = true,
+                stopping = false,
+                persistedCard = persisted,
+            ) ?: return@withLock null
+            broadcastNotifier.recordRecoveredSpec(spec)
+            spec
+        }
 
     fun recoverOrphanBroadcastNotificationSpec(): NfcBroadcastNotificationSpec? {
         if (!rootController.isOverrideActive()) return null
         val persisted = rootController.readActiveOverrideCard()
-        val spec = resolveBroadcastNotificationSpec(
-            nfcState = _state.value,
-            rootOverrideActive = true,
-            stopping = false,
-            persistedCard = persisted,
-        ) ?: return null
-        broadcastNotifier.recordRecoveredSpec(spec)
-        return spec
+        return notificationCoordinator.withLock {
+            val spec = resolveBroadcastNotificationSpec(
+                nfcState = _state.value,
+                rootOverrideActive = true,
+                stopping = false,
+                persistedCard = persisted,
+            ) ?: return@withLock null
+            broadcastNotifier.recordRecoveredSpec(spec)
+            spec
+        }
     }
 
     fun clearError() {
@@ -266,7 +319,7 @@ class PhoneNfcController(private val context: Context) {
                 }
                 if (isNewSessionTap) {
                     notificationScope.launch {
-                        syncBroadcastNotification(stopping = false)
+                        syncBroadcastNotification()
                     }
                 }
             }
@@ -332,16 +385,20 @@ class PhoneNfcController(private val context: Context) {
         hardwareScope.async { stopEmulationInternal() }.await()
 
     private suspend fun stopEmulationInternal(): Result<Unit> = transitionMutex.withLock {
-        val wasRoot = _state.value is PhoneNfcState.EmulatingRootUid ||
-            withContext(Dispatchers.IO) { rootController.isOverrideActive() }
-        if (wasRoot || _state.value is PhoneNfcState.EmulatingHce) {
-            syncBroadcastNotification(stopping = true)
+        try {
+            val wasRoot = _state.value is PhoneNfcState.EmulatingRootUid ||
+                withContext(Dispatchers.IO) { rootController.isOverrideActive() }
+            if (wasRoot || _state.value is PhoneNfcState.EmulatingHce) {
+                syncBroadcastNotification(stopping = true)
+            }
+            clearHceBridge()
+            if (wasRoot) return@withLock restoreStockNfcConfigLocked()
+            _state.value = PhoneNfcState.Idle(capabilities = withContext(Dispatchers.IO) { readCapabilities() })
+            syncBroadcastNotification(stopping = false)
+            Result.success(Unit)
+        } finally {
+            notificationCoordinator.clearStopping()
         }
-        clearHceBridge()
-        if (wasRoot) return@withLock restoreStockNfcConfigLocked()
-        _state.value = PhoneNfcState.Idle(capabilities = withContext(Dispatchers.IO) { readCapabilities() })
-        syncBroadcastNotification(stopping = false)
-        Result.success(Unit)
     }
 
     suspend fun restoreStockNfcConfig(): Result<Unit> =
@@ -366,25 +423,16 @@ class PhoneNfcController(private val context: Context) {
                 },
             )
         } finally {
+            notificationCoordinator.clearStopping()
             _transitionStage.value = null
         }
     }
 
-    private fun syncBroadcastNotification(stopping: Boolean) {
-        val current = _state.value
-        val rootActive = _capabilities.value.rootOverrideActive || current is PhoneNfcState.EmulatingRootUid
-        val persisted = if (current !is PhoneNfcState.EmulatingRootUid && rootActive) {
-            rootController.peekActiveOverrideCard()
-        } else {
-            null
-        }
-        val spec = resolveBroadcastNotificationSpec(
-            nfcState = current,
-            rootOverrideActive = rootActive,
-            stopping = stopping,
-            persistedCard = persisted,
-        )
-        broadcastNotifier.sync(spec)
+    private fun syncBroadcastNotification(
+        stopping: Boolean? = null,
+        repostIfActive: Boolean = false,
+    ) {
+        notificationCoordinator.sync(stopping = stopping, repostIfActive = repostIfActive)
     }
 
     /**
@@ -441,6 +489,7 @@ class PhoneNfcController(private val context: Context) {
             hasSuBinary = rootController.hasSuBinary(),
             rootOverrideActive = rootController.isOverrideActive(),
             offHostWalletBlockingHce = detectOffHostWalletBlockingHce(),
+            isLoaded = true,
         )
         _capabilities.value = caps
         return caps
@@ -458,6 +507,8 @@ class PhoneNfcController(private val context: Context) {
     }
 
     private fun failWith(message: String): Result<Unit> {
+        // The error replaces the HCE card on screen, so that card must also stop answering readers.
+        if (_state.value is PhoneNfcState.EmulatingHce) clearHceBridge()
         _state.value = PhoneNfcState.Error(message)
         syncBroadcastNotification(stopping = false)
         return Result.failure(IllegalStateException(message))

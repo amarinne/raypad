@@ -3,19 +3,19 @@ package com.ez.flipperremote.nfc
 import android.content.Context
 import android.provider.Settings
 import android.util.Log
+import com.ez.flipperremote.interruptingOnCancel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.coroutineContext
 
 private const val TAG = "RootNfcUidController"
 private const val ROOT_CMD_TIMEOUT_SEC = 45L
+private const val CANCEL_GRACE_MS = 150L
 private const val MAX_ROOT_OUTPUT_CHARS = 65_536
 private const val WORLD_READABLE_OCTAL = "0644"
 private const val RUNTIME_STAGE_DIR = "/dev/.flipper_nfc_uid"
@@ -576,8 +576,135 @@ class RootNfcUidController private constructor(
             sb.appendLine("fi")
         }
 
+        internal const val STAGE_CANCEL_MARKER = ".cancelled"
+        internal const val STALE_STAGE_MAX_AGE_MS = 120_000L
+
+        /**
+         * Guards a root staging directory against mid-run cancellation or failure: refuses to start if
+         * already cancelled/missing, and registers an EXIT trap that removes `$DST` as root whenever
+         * the script exits non-zero or the app has written `$DST/.cancelled`.
+         */
+        internal fun appendStageCancelGuard(sb: StringBuilder, stageDirPath: String) {
+            sb.appendLine("""DST="$stageDirPath"""")
+            sb.appendLine("""CANCEL="${'$'}DST/$STAGE_CANCEL_MARKER"""")
+            sb.appendLine("""if [ ! -d "${'$'}DST" ]; then""")
+            sb.appendLine("  exit 130")
+            sb.appendLine("fi")
+            sb.appendLine("cleanup_stage() {")
+            sb.appendLine("  rc=${'$'}?")
+            sb.appendLine("  trap - EXIT HUP INT TERM")
+            sb.appendLine("""  if [ "${'$'}rc" -ne 0 ] || [ -f "${'$'}CANCEL" ]; then""")
+            sb.appendLine("""    chmod -R u+w "${'$'}DST" 2>/dev/null || true""")
+            sb.appendLine("""    rm -r -- "${'$'}DST" 2>/dev/null || true""")
+            sb.appendLine("  fi")
+            sb.appendLine("""  exit "${'$'}rc"""")
+            sb.appendLine("}")
+            sb.appendLine("trap cleanup_stage EXIT")
+            sb.appendLine("trap 'exit 130' HUP INT TERM")
+            sb.appendLine("""if [ -f "${'$'}CANCEL" ]; then""")
+            sb.appendLine("  exit 130")
+            sb.appendLine("fi")
+        }
+
+        internal fun cleanupStaleStageDirs(
+            cacheDir: File,
+            prefix: String,
+            maxAgeMs: Long = STALE_STAGE_MAX_AGE_MS,
+            nowMs: Long = System.currentTimeMillis(),
+        ) {
+            val dirs = cacheDir.listFiles { file -> file.isDirectory && file.name.startsWith(prefix) } ?: return
+            for (dir in dirs) {
+                val cancelMarker = File(dir, STAGE_CANCEL_MARKER)
+                val referenceTime = if (cancelMarker.isFile) {
+                    maxOf(dir.lastModified(), cancelMarker.lastModified())
+                } else {
+                    dir.lastModified()
+                }
+                if (nowMs - referenceTime >= maxAgeMs) {
+                    runCatching { dir.deleteRecursively() }
+                }
+            }
+        }
+
         internal val suExecLock = Any()
         private val suExecMutex = Mutex()
+
+        private class SuCancelState(
+            private val onAbandoned: (() -> Unit)? = null,
+        ) {
+            private val lock = Any()
+            private val abandonedLock = Any()
+            private var abandoned: Boolean = false
+            private var cancelled: Boolean = false
+            private var completed: Boolean = false
+            private var activeProcess: Process? = null
+            private var waitingThread: Thread? = null
+
+            fun isCancelled(): Boolean = synchronized(lock) { cancelled }
+
+            fun notifyAbandonedOnce() {
+                synchronized(abandonedLock) {
+                    if (!abandoned) {
+                        abandoned = true
+                        runCatching { onAbandoned?.invoke() }
+                    }
+                }
+            }
+
+            /** Returns false if already cancelled before the process could be registered. */
+            fun registerProcess(proc: Process): Boolean = synchronized(lock) {
+                if (cancelled) {
+                    false
+                } else {
+                    activeProcess = proc
+                    true
+                }
+            }
+
+            fun beginWait(thread: Thread) {
+                synchronized(lock) {
+                    if (cancelled) throw CancellationException("Root command cancelled")
+                    waitingThread = thread
+                }
+            }
+
+            fun endWait(finishedNormally: Boolean) {
+                synchronized(lock) {
+                    waitingThread = null
+                    if (cancelled) {
+                        Thread.interrupted()
+                    } else if (finishedNormally) {
+                        completed = true
+                        activeProcess = null
+                    }
+                }
+            }
+
+            fun cancelNow() {
+                val procToStop = synchronized(lock) {
+                    if (completed) return
+                    cancelled = true
+                    activeProcess
+                }
+                if (procToStop != null) {
+                    notifyAbandonedOnce()
+                    terminateProcess(procToStop)
+                }
+                synchronized(lock) {
+                    waitingThread?.interrupt()
+                }
+            }
+        }
+
+        private fun terminateProcess(proc: Process) {
+            runCatching { proc.outputStream.close() }
+            runCatching { proc.destroy() }
+            runCatching { proc.waitFor(CANCEL_GRACE_MS, TimeUnit.MILLISECONDS) }
+            if (runCatching { proc.isAlive }.getOrDefault(false)) {
+                runCatching { proc.destroyForcibly() }
+            }
+            runCatching { proc.inputStream.close() }
+        }
 
         internal fun resolveSuBinary(): String {
             SU_PATHS.firstOrNull { File(it).canExecute() }?.let { return it }
@@ -598,19 +725,21 @@ class RootNfcUidController private constructor(
             failurePrefix: String,
             timeoutMessage: String,
             trackMountSentinel: Boolean = false,
+            onAbandoned: (() -> Unit)? = null,
+            processFactory: (String) -> Process = ::startSuProcess,
         ): Result<String> = suExecMutex.withLock {
-            val job = coroutineContext[Job]
             scriptDir.mkdirs()
             val scriptFile = File(scriptDir, "${scriptPrefix}${UUID.randomUUID()}.sh")
             try {
                 scriptFile.writeText(scriptBody)
-                runSuBlocking(
+                runSuCancellable(
                     command = "sh '${scriptFile.absolutePath}'",
                     timeoutSec = timeoutSec,
                     failurePrefix = failurePrefix,
                     timeoutMessage = timeoutMessage,
                     trackMountSentinel = trackMountSentinel,
-                    cancellableJob = job,
+                    onAbandoned = onAbandoned,
+                    processFactory = processFactory,
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -619,25 +748,27 @@ class RootNfcUidController private constructor(
             }
         }
 
+        private fun startSuProcess(command: String): Process =
+            ProcessBuilder(resolveSuBinary(), "-c", command)
+                .redirectErrorStream(true)
+                .start()
+
         internal suspend fun executeSuCommand(
             command: String,
             timeoutSec: Long,
             failurePrefix: String,
             timeoutMessage: String,
+            processFactory: (String) -> Process = ::startSuProcess,
         ): Result<String> = suExecMutex.withLock {
-            val job = coroutineContext[Job]
-            try {
-                runSuBlocking(
-                    command = command,
-                    timeoutSec = timeoutSec,
-                    failurePrefix = failurePrefix,
-                    timeoutMessage = timeoutMessage,
-                    trackMountSentinel = false,
-                    cancellableJob = job,
-                )
-            } catch (e: CancellationException) {
-                throw e
-            }
+            runSuCancellable(
+                command = command,
+                timeoutSec = timeoutSec,
+                failurePrefix = failurePrefix,
+                timeoutMessage = timeoutMessage,
+                trackMountSentinel = false,
+                onAbandoned = null,
+                processFactory = processFactory,
+            )
         }
 
         internal fun executeSuCommandBlocking(
@@ -651,8 +782,33 @@ class RootNfcUidController private constructor(
             failurePrefix = failurePrefix,
             timeoutMessage = timeoutMessage,
             trackMountSentinel = false,
-            cancellableJob = null,
+            cancelState = null,
         )
+
+        private suspend fun runSuCancellable(
+            command: String,
+            timeoutSec: Long,
+            failurePrefix: String,
+            timeoutMessage: String,
+            trackMountSentinel: Boolean,
+            onAbandoned: (() -> Unit)?,
+            processFactory: (String) -> Process,
+        ): Result<String> {
+            val cancelState = SuCancelState(onAbandoned)
+            return interruptingOnCancel(interrupt = cancelState::cancelNow) {
+                withContext(Dispatchers.IO) {
+                    runSuBlocking(
+                        command = command,
+                        timeoutSec = timeoutSec,
+                        failurePrefix = failurePrefix,
+                        timeoutMessage = timeoutMessage,
+                        trackMountSentinel = trackMountSentinel,
+                        cancelState = cancelState,
+                        processFactory = processFactory,
+                    )
+                }
+            }
+        }
 
         private fun runSuBlocking(
             command: String,
@@ -660,15 +816,16 @@ class RootNfcUidController private constructor(
             failurePrefix: String,
             timeoutMessage: String,
             trackMountSentinel: Boolean,
-            cancellableJob: Job?,
+            cancelState: SuCancelState?,
+            processFactory: (String) -> Process = ::startSuProcess,
         ): Result<String> = synchronized(suExecLock) {
-            var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
             var proc: Process? = null
             try {
+                if (cancelState?.isCancelled() == true) {
+                    throw CancellationException("Root command cancelled")
+                }
                 val started = try {
-                    ProcessBuilder(resolveSuBinary(), "-c", command)
-                        .redirectErrorStream(true)
-                        .start()
+                    processFactory(command)
                 } catch (err: java.io.IOException) {
                     val ex = if (trackMountSentinel) {
                         RootCommandException("Root access unavailable", mountStarted = false, cause = err)
@@ -678,11 +835,10 @@ class RootNfcUidController private constructor(
                     return@synchronized Result.failure(ex)
                 }
                 proc = started
-                cancelHandle = cancellableJob?.invokeOnCompletion { cause ->
-                    if (cause != null) {
-                        runCatching { started.destroyForcibly() }
-                        runCatching { started.inputStream.close() }
-                    }
+                if (cancelState != null && !cancelState.registerProcess(started)) {
+                    cancelState.notifyAbandonedOnce()
+                    terminateProcess(started)
+                    throw CancellationException("Root command cancelled")
                 }
                 runCatching { started.outputStream.close() }
                 val outBuf = StringBuffer()
@@ -701,12 +857,21 @@ class RootNfcUidController private constructor(
                         }
                     }
                 }.apply { isDaemon = true; start() }
-                val finished = started.waitFor(timeoutSec, TimeUnit.SECONDS)
+                var finished = false
+                cancelState?.beginWait(Thread.currentThread())
+                try {
+                    finished = started.waitFor(timeoutSec, TimeUnit.SECONDS)
+                } finally {
+                    cancelState?.endWait(finishedNormally = finished)
+                }
+                if (cancelState?.isCancelled() == true) {
+                    throw CancellationException("Root command cancelled")
+                }
                 if (!finished) {
-                    started.destroyForcibly()
-                    runCatching { started.inputStream.close() }
+                    cancelState?.notifyAbandonedOnce()
+                    terminateProcess(started)
                     reader.join(1_000L)
-                    if (cancellableJob?.isCancelled == true) {
+                    if (cancelState?.isCancelled() == true) {
                         throw CancellationException("Root command cancelled")
                     }
                     val ex = if (trackMountSentinel) {
@@ -718,7 +883,7 @@ class RootNfcUidController private constructor(
                     return@synchronized Result.failure(ex)
                 }
                 reader.join(2_000L)
-                if (cancellableJob?.isCancelled == true) {
+                if (cancelState?.isCancelled() == true) {
                     throw CancellationException("Root command cancelled")
                 }
                 val rawOutput = outBuf.toString()
@@ -742,16 +907,27 @@ class RootNfcUidController private constructor(
                 markRootAccessConfirmed()
                 Result.success(output)
             } catch (e: CancellationException) {
-                runCatching { proc?.destroyForcibly() }
+                if (proc != null) {
+                    if (cancelState != null) {
+                        cancelState.notifyAbandonedOnce()
+                    } else {
+                        terminateProcess(proc)
+                    }
+                }
                 throw e
             } catch (e: InterruptedException) {
-                runCatching { proc?.destroyForcibly() }
+                if (cancelState?.isCancelled() == true) {
+                    if (proc != null) cancelState.notifyAbandonedOnce()
+                    throw CancellationException("Root command cancelled")
+                }
+                if (proc != null) {
+                    cancelState?.notifyAbandonedOnce()
+                    terminateProcess(proc)
+                }
                 Thread.currentThread().interrupt()
                 throw CancellationException("Root command interrupted")
             } catch (t: Throwable) {
                 Result.failure(t)
-            } finally {
-                cancelHandle?.dispose()
             }
         }
 

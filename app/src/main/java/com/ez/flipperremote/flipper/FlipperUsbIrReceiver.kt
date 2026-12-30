@@ -15,10 +15,14 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import com.ez.flipperremote.ir.IrSignal
 import com.ez.flipperremote.ir.external.FlipperUsbIrTransmitter
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,6 +30,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
@@ -185,16 +190,14 @@ class FlipperUsbIrReceiver(context: Context) {
         lastStoppedJob = null
         val label = device.productName?.takeIf { it.isNotBlank() } ?: "Flipper Zero"
 
-        readJob = scope.launch(Dispatchers.IO) {
-            prevJob?.cancelAndJoin()
-            if (!isActive) return@launch
+        readJob = launchReaderSequentially(scope, Dispatchers.IO, prevJob) {
             val conn = manager.openDevice(device)
             if (conn == null || !conn.claimInterface(dataIface, true)) {
                 conn?.close()
                 if (isActive) {
                     _state.value = UsbCaptureState.Error("Could not claim Flipper Zero USB interface")
                 }
-                return@launch
+                return@launchReaderSequentially
             }
             val commClaimed = commIface?.let { conn.claimInterface(it, true) } == true
             var disconnected = false
@@ -203,7 +206,7 @@ class FlipperUsbIrReceiver(context: Context) {
                 // Assert DTR + RTS on CDC control interface so Flipper starts CLI output
                 val commIndex = commIface?.id ?: 0
                 conn.controlTransfer(0x21, 0x22, 0x03, commIndex, null, 0, 500)
-                if (!isActive) return@launch
+                if (!isActive) return@launchReaderSequentially
                 val parser = FlipperCliIrParser()
                 val startCmd = "\u0003\r\nir rx\r\n".toByteArray(StandardCharsets.US_ASCII)
                 val written = conn.bulkTransfer(outEp, startCmd, startCmd.size, 500)
@@ -211,10 +214,10 @@ class FlipperUsbIrReceiver(context: Context) {
                     if (isActive) {
                         _state.value = UsbCaptureState.Error("Failed to start Flipper Zero IR receiver")
                     }
-                    return@launch
+                    return@launchReaderSequentially
                 }
                 startedRx = true
-                if (!isActive) return@launch
+                if (!isActive) return@launchReaderSequentially
                 _state.value = UsbCaptureState.Listening(label)
 
                 val buf = ByteArray(1024)
@@ -313,6 +316,23 @@ class FlipperUsbIrReceiver(context: Context) {
         private const val MAX_CONSECUTIVE_FAST_ERRORS = 5
         private const val MAX_LINE_BUF_CHARS = 65_536
         private const val PERMISSION_TIMEOUT_MS = 30_000L
+
+        /**
+         * Launches a reader job with [CoroutineStart.ATOMIC] so even a cancel before [dispatcher]
+         * runs still enters [NonCancellable] to finish cancelling and joining [prevJob] before
+         * exiting, preserving exclusive USB interface ownership across rapid stop/start cycles.
+         */
+        @OptIn(DelicateCoroutinesApi::class)
+        internal fun launchReaderSequentially(
+            scope: CoroutineScope,
+            dispatcher: CoroutineDispatcher,
+            prevJob: Job?,
+            block: suspend CoroutineScope.() -> Unit,
+        ): Job = scope.launch(dispatcher, start = CoroutineStart.ATOMIC) {
+            withContext(NonCancellable) { prevJob?.cancelAndJoin() }
+            if (!isActive) return@launch
+            block()
+        }
     }
 }
 

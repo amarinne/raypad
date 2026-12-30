@@ -57,6 +57,13 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        if (!isChangingConfigurations) {
+            viewModel.onAppStopped()
+        }
+        super.onStop()
+    }
+
     override fun onDestroy() {
         if (!isChangingConfigurations) {
             app.flipperUsbIrReceiver.stopListening()

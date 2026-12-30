@@ -22,7 +22,7 @@ import java.io.File
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.util.UUID
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Immutable
 data class OfficialFlipperStatus(
@@ -243,15 +243,28 @@ class OfficialFlipperBridge(private val context: Context) {
                 ?: return@withLock Result.failure(
                     IllegalStateException("Flipper app not installed")
                 )
-            val stageDir = File(context.cacheDir, "official_flipper_pull_${UUID.randomUUID()}")
+            RootNfcUidController.cleanupStaleStageDirs(context.cacheDir, STAGE_DIR_PREFIX)
+            val stageDir = File(context.cacheDir, "$STAGE_DIR_PREFIX${UUID.randomUUID()}")
+            val scriptAbandoned = AtomicBoolean(false)
             try {
                 if (!stageDir.mkdirs() && !stageDir.isDirectory) {
                     return@withLock Result.failure(IllegalStateException("Could not create root staging directory"))
                 }
+                // Pre-create top-level stage subdirs as app uid so cleanup stays possible even after SIGKILL.
+                for (sub in listOf("db", "keysfiles", "loose")) {
+                    File(stageDir, sub).mkdirs()
+                }
                 val uid = android.os.Process.myUid()
                 val script = buildRootPullScript(pkg = pkg, stageDirPath = stageDir.absolutePath, uid = uid)
 
-                val result = runSuScript(script)
+                val result = runSuScript(script) {
+                    scriptAbandoned.set(true)
+                    runCatching {
+                        if (stageDir.isDirectory) {
+                            File(stageDir, RootNfcUidController.STAGE_CANCEL_MARKER).writeText("cancelled\n")
+                        }
+                    }
+                }
                 if (result.isFailure) {
                     return@withLock Result.failure(
                         result.exceptionOrNull() ?: IllegalStateException("Root pull failed")
@@ -287,7 +300,10 @@ class OfficialFlipperBridge(private val context: Context) {
             } catch (t: Throwable) {
                 Result.failure(t)
             } finally {
-                runCatching { stageDir.deleteRecursively() }
+                // Leave abandoned stage dirs for the root script's EXIT trap (or stale sweep) instead of deleting under it.
+                if (!scriptAbandoned.get()) {
+                    runCatching { stageDir.deleteRecursively() }
+                }
             }
         }
     }
@@ -369,7 +385,7 @@ class OfficialFlipperBridge(private val context: Context) {
         return imported
     }
 
-    private suspend fun runSuScript(script: String): Result<String> =
+    private suspend fun runSuScript(script: String, onAbandoned: () -> Unit): Result<String> =
         RootNfcUidController.executeSuScript(
             scriptDir = context.cacheDir,
             scriptPrefix = "pull_flipper_keys_",
@@ -377,6 +393,7 @@ class OfficialFlipperBridge(private val context: Context) {
             timeoutSec = ROOT_PULL_TIMEOUT_SEC,
             failurePrefix = "Root pull failed",
             timeoutMessage = "Root pull timed out",
+            onAbandoned = onAbandoned,
         )
 
     private fun resolveDisplayName(uri: Uri): String? {
@@ -410,6 +427,7 @@ class OfficialFlipperBridge(private val context: Context) {
 
     companion object {
         private const val TAG = "OfficialFlipperBridge"
+        private const val STAGE_DIR_PREFIX = "official_flipper_pull_"
         private const val PLAY_STORE_PACKAGE = "com.flipperdevices.app"
         private const val ROOT_PULL_TIMEOUT_SEC = 30L
         internal const val MAX_IMPORT_BYTES = 8 * 1024 * 1024
@@ -432,6 +450,7 @@ class OfficialFlipperBridge(private val context: Context) {
             return buildString {
                 appendLine("set -e")
                 RootNfcUidController.appendGlobalMountNamespacePrelude(this)
+                RootNfcUidController.appendStageCancelGuard(this, stageDirPath)
                 appendLine("""BASE="/data/user/$userId/$pkg"""")
                 appendLine("""if [ ! -d "${'$'}BASE" ]; then""")
                 appendLine("""  BASE="/data_mirror/data_ce/null/$userId/$pkg"""")
@@ -445,32 +464,39 @@ class OfficialFlipperBridge(private val context: Context) {
                 appendLine("""  echo "Flipper app data not found" >&2""")
                 appendLine("  exit 1")
                 appendLine("fi")
-                appendLine("""DST="$stageDirPath"""")
+                appendLine("""if [ -f "${'$'}CANCEL" ]; then exit 130; fi""")
                 appendLine("""mkdir -p "${'$'}DST/db" "${'$'}DST/keysfiles" "${'$'}DST/loose"""")
                 appendLine("""if [ -f "${'$'}BASE/databases/flipper.db" ]; then""")
                 appendLine("""  cp "${'$'}BASE/databases/flipper.db" "${'$'}DST/db/flipper.db"""")
                 // Omit live -shm so SQLite rebuilds it cleanly from -wal.
                 appendLine("  for f in flipper.db-wal flipper.db-journal; do")
+                appendLine("""    if [ -f "${'$'}CANCEL" ]; then exit 130; fi""")
                 appendLine("""    if [ -f "${'$'}BASE/databases/${'$'}f" ]; then""")
                 appendLine("""      cp "${'$'}BASE/databases/${'$'}f" "${'$'}DST/db/${'$'}f" 2>/dev/null || true""")
                 appendLine("    fi")
                 appendLine("  done")
                 appendLine("fi")
+                appendLine("""if [ -f "${'$'}CANCEL" ]; then exit 130; fi""")
                 appendLine("""if [ -d "${'$'}BASE/files/keysfiles" ]; then""")
                 appendLine("""  cp -r "${'$'}BASE/files/keysfiles/." "${'$'}DST/keysfiles/" 2>/dev/null || true""")
                 appendLine("fi")
+                appendLine("""if [ -f "${'$'}CANCEL" ]; then exit 130; fi""")
                 appendLine("""if [ -d "${'$'}BASE/files" ]; then""")
                 appendLine("  for ext in ir nfc sub rfid ibtn; do")
+                appendLine("""    if [ -f "${'$'}CANCEL" ]; then exit 130; fi""")
                 appendLine("""    find "${'$'}BASE/files" -path "${'$'}BASE/files/keysfiles" -prune -o -type f -iname "*.${'$'}ext" -print 2>/dev/null | while IFS= read -r f; do""")
+                appendLine("""      if [ -f "${'$'}CANCEL" ]; then exit 130; fi""")
                 appendLine("""      rel="${'$'}{f#${'$'}BASE/files/}"""")
                 appendLine("""      mkdir -p "${'$'}DST/loose/${'$'}(dirname "${'$'}rel")" 2>/dev/null || true""")
                 appendLine("""      cp "${'$'}f" "${'$'}DST/loose/${'$'}rel" 2>/dev/null || true""")
                 appendLine("    done")
                 appendLine("  done")
                 appendLine("fi")
+                appendLine("""if [ -f "${'$'}CANCEL" ]; then exit 130; fi""")
                 appendLine("""chown -R $uid:$uid "${'$'}DST" 2>/dev/null || true""")
                 appendLine("""chmod -R u+rwX "${'$'}DST" 2>/dev/null || true""")
                 RootNfcUidController.appendPreserveSelinuxContext(this, refVar = "${'$'}DST", targetVar = "${'$'}DST")
+                appendLine("""if [ -f "${'$'}CANCEL" ]; then exit 130; fi""")
             }.trimEnd()
         }
 

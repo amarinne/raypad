@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
 import android.widget.Toast
@@ -27,6 +28,7 @@ import com.ez.flipperremote.nfc.FlipperNfcCardParser
 import com.ez.flipperremote.nfc.NfcBroadcastService
 import com.ez.flipperremote.nfc.PhoneNfcState
 import com.ez.flipperremote.storage.ItemImageStore
+import com.ez.flipperremote.storage.reportingStorageFailures
 import com.ez.flipperremote.subghz.SubGhzGroupEngine
 import com.ez.flipperremote.subghz.SubGhzRemoteGroup
 import com.ez.flipperremote.subghz.SubGhzRemoteShell
@@ -479,6 +481,7 @@ class QuickIrWidgetProvider : AppWidgetProvider() {
         internal const val REQUEST_CODE_BLAST_BASE = 0x180000
         private const val OPEN_APP_EMPTY_REQUEST_CODE = REQUEST_CODE_OPEN_BASE
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            .reportingStorageFailures { Log.w("QuickIrWidget", "Could not save widget state", it) }
         internal val widgetAcBlastMutex = Mutex()
 
         internal fun openSlotRequestCode(widgetId: Int, slotIndex: Int): Int =

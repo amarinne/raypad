@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -163,6 +164,7 @@ class PhoneIrTransmitter private constructor(
 
                 var elapsedMs = firstOutcome.elapsedMs
                 val repeatPattern = burst.repeatPatternUs ?: burst.patternUs
+                val fullCodeSignal = fullCodeRepeatSignal(signal, burst)
                 val repeatBurst = IrBurst(
                     frequencyHz = burst.frequencyHz,
                     patternUs = repeatPattern,
@@ -180,7 +182,7 @@ class PhoneIrTransmitter private constructor(
                     }
                     if (!isActive || !holdJob.isActive || continuousGeneration.get() != gen) break
                     val txStartNs = System.nanoTime()
-                    val res = transmitRepeatIfStillHeld(repeatBurst, gen, holdJob) ?: break
+                    val res = transmitRepeatIfStillHeld(repeatBurst, fullCodeSignal, gen, holdJob) ?: break
                     if (res.isFailure) break
                     recordTransmittedBurst()
                     elapsedMs = (System.nanoTime() - txStartNs) / 1_000_000L
@@ -314,6 +316,7 @@ class PhoneIrTransmitter private constructor(
 
     private suspend fun transmitRepeatIfStillHeld(
         burst: IrBurst,
+        fullCodeSignal: IrSignal?,
         expectedGen: Long,
         holdJob: Job,
     ): Result<Unit>? = withContext(Dispatchers.IO) {
@@ -328,7 +331,7 @@ class PhoneIrTransmitter private constructor(
                             performHaptic(HapticCue.TICK, true)
                         }
                         withContext(NonCancellable) {
-                            emitBurstLocked(burst, null).also { emitted = it }
+                            emitBurstLocked(burst, fullCodeSignal, isRepeat = true).also { emitted = it }
                         }
                     }
                 }
@@ -356,14 +359,18 @@ class PhoneIrTransmitter private constructor(
     private fun isValidBurst(burst: IrBurst): Boolean =
         burst.frequencyHz > 0 && burst.patternUs.isNotEmpty() && burst.patternUs.none { it <= 0 }
 
-    private suspend fun emitBurstLocked(burst: IrBurst, signal: IrSignal?): Result<Unit> {
+    private suspend fun emitBurstLocked(
+        burst: IrBurst,
+        signal: IrSignal?,
+        isRepeat: Boolean = false,
+    ): Result<Unit> {
         if (!isValidBurst(burst)) {
             return Result.failure(IllegalArgumentException("Invalid IR burst parameters"))
         }
         val ext = externalBackend
         ext?.awaitReady()
         return if (ext != null && ext.shouldHandleTransmit(hasBuiltInIr)) {
-            ext.transmit(burst, signal)
+            if (isRepeat) ext.transmitRepeat(burst, signal) else ext.transmit(burst, signal)
         } else {
             val manager = irManager
             if (!hasBuiltInIr || manager == null) {
@@ -401,6 +408,18 @@ class PhoneIrTransmitter private constructor(
             externalBackend = externalBackend,
             performHaptic = onHaptic,
         )
+
+        private val TOGGLE_BIT_PROTOCOLS = setOf("rc5", "rc5x", "rc6")
+
+        /**
+         * The original signal when holding a key repeats its complete code, or null when repeats use another frame
+         * (NEC, SIRC, Pioneer). RC5 and RC6 are excluded because Flipper flips their toggle bit on every parsed send,
+         * which a receiver reads as a new press; their raw burst keeps the bit.
+         */
+        internal fun fullCodeRepeatSignal(signal: IrSignal, burst: IrBurst): IrSignal? = signal.takeIf {
+            (burst.repeatPatternUs == null || burst.repeatPatternUs === burst.patternUs) &&
+                (signal !is IrSignal.Parsed || signal.protocol.trim().lowercase(Locale.ROOT) !in TOGGLE_BIT_PROTOCOLS)
+        }
 
         fun computeRepeatRemainingDelayMs(periodMs: Long, elapsedTransmitMs: Long): Long =
             (periodMs - elapsedTransmitMs).coerceAtLeast(0L)

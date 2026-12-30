@@ -104,6 +104,10 @@ class MiRemoteImporterTest {
         assertTrue(flipperScript.contains("""-path "${'$'}BASE/files/keysfiles" -prune"""))
         assertTrue(flipperScript.contains("stat -c %C"))
         assertFalse("Flipper script must not run restorecon -R on app cache dir", flipperScript.contains("restorecon -R"))
+        assertTrue("Mi Remote script must watch for cancellation marker", miScript.contains(".cancelled"))
+        assertTrue("Mi Remote script must clean up stage dir on failure/cancel", miScript.contains("trap cleanup_stage EXIT"))
+        assertTrue("Flipper script must watch for cancellation marker", flipperScript.contains(".cancelled"))
+        assertTrue("Flipper script must clean up stage dir on failure/cancel", flipperScript.contains("trap cleanup_stage EXIT"))
     }
 
     @Test

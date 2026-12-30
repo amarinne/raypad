@@ -1,9 +1,13 @@
 package com.ez.flipperremote.ir.external
 
+import com.ez.flipperremote.interruptingOnCancel
 import com.ez.flipperremote.ir.IrBurst
+import com.ez.flipperremote.monotonicDeadlineNs
+import com.ez.flipperremote.remainingMonotonicMs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -77,10 +81,7 @@ class WifiIrHubTransmitter internal constructor(
                 val boundedTimeoutMs = timeoutMs.coerceIn(400, 4_000)
                 val found = LinkedHashMap<String, DiscoveredBroadLinkHub>()
                 DatagramSocket().use { socket ->
-                    val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                        if (cause != null) runCatching { socket.close() }
-                    }
-                    try {
+                    interruptingOnCancel(interrupt = socket::close) {
                         socket.broadcast = true
                         val localAddr = resolveLocalIpv4Address()
                         val localPort = socket.localPort
@@ -92,11 +93,11 @@ class WifiIrHubTransmitter internal constructor(
                         socket.send(DatagramPacket(probe, probe.size, target, BroadLinkProtocol.UDP_PORT))
 
                         val rxBuf = ByteArray(1024)
-                        val deadline = System.currentTimeMillis() + boundedTimeoutMs
-                        while (isActive) {
-                            val remaining = deadline - System.currentTimeMillis()
+                        val deadlineNs = monotonicDeadlineNs(boundedTimeoutMs.toLong())
+                        while (true) {
+                            val remaining = remainingMonotonicMs(deadlineNs)
                             if (remaining <= 0L) break
-                            socket.soTimeout = remaining.toInt().coerceAtLeast(1)
+                            socket.soTimeout = remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt().coerceAtLeast(1)
                             val packet = DatagramPacket(rxBuf, rxBuf.size)
                             try {
                                 socket.receive(packet)
@@ -109,12 +110,10 @@ class WifiIrHubTransmitter internal constructor(
                             } catch (_: java.net.SocketTimeoutException) {
                                 break
                             } catch (e: SocketException) {
-                                if (!isActive) throw CancellationException("BroadLink discovery cancelled", e)
+                                currentCoroutineContext().ensureActive()
                                 throw e
                             }
                         }
-                    } finally {
-                        cancelHandle?.dispose()
                     }
                 }
                 Result.success(found.values.toList())
@@ -234,7 +233,6 @@ class WifiIrHubTransmitter internal constructor(
     }
 
     private suspend fun transmitTasmota(host: String, burst: IrBurst): Result<Unit> {
-        var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
         return try {
             val url = URL(buildTasmotaRawUrl(host, burst))
             val conn = (url.openConnection() as HttpURLConnection).apply {
@@ -243,22 +241,20 @@ class WifiIrHubTransmitter internal constructor(
                 connectTimeout = HTTP_TIMEOUT_MS
                 readTimeout = HTTP_TIMEOUT_MS
             }
-            cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) runCatching { conn.disconnect() }
-            }
             try {
-                val code = conn.responseCode
-                val body = readAndCloseResponse(conn, code in 200..299)
-                if (code !in 200..299) {
-                    error("Tasmota HTTP $code from $host")
+                interruptingOnCancel(interrupt = conn::disconnect) {
+                    val code = conn.responseCode
+                    val body = readAndCloseResponse(conn, code in 200..299)
+                    if (code !in 200..299) {
+                        error("Tasmota HTTP $code from $host")
+                    }
+                    val tasmotaErr = parseTasmotaError(body)
+                    if (tasmotaErr != null) {
+                        error("Tasmota error from $host: $tasmotaErr")
+                    }
+                    Result.success(Unit)
                 }
-                val tasmotaErr = parseTasmotaError(body)
-                if (tasmotaErr != null) {
-                    error("Tasmota error from $host: $tasmotaErr")
-                }
-                Result.success(Unit)
             } finally {
-                cancelHandle?.dispose()
                 conn.disconnect()
             }
         } catch (ce: CancellationException) {
@@ -270,7 +266,6 @@ class WifiIrHubTransmitter internal constructor(
     }
 
     private suspend fun transmitEspHome(host: String, burst: IrBurst): Result<Unit> {
-        var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
         return try {
             val url = URL(buildEspHomeUrl(host))
             val body = buildEspHomeJsonBody(burst).toByteArray(StandardCharsets.UTF_8)
@@ -283,19 +278,17 @@ class WifiIrHubTransmitter internal constructor(
                 setRequestProperty("Content-Type", "application/json")
                 setFixedLengthStreamingMode(body.size)
             }
-            cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) runCatching { conn.disconnect() }
-            }
             try {
-                conn.outputStream.use { it.write(body) }
-                val code = conn.responseCode
-                readAndCloseResponse(conn, code in 200..299)
-                if (code !in 200..299) {
-                    error("ESPHome HTTP $code from $host")
+                interruptingOnCancel(interrupt = conn::disconnect) {
+                    conn.outputStream.use { it.write(body) }
+                    val code = conn.responseCode
+                    readAndCloseResponse(conn, code in 200..299)
+                    if (code !in 200..299) {
+                        error("ESPHome HTTP $code from $host")
+                    }
+                    Result.success(Unit)
                 }
-                Result.success(Unit)
             } finally {
-                cancelHandle?.dispose()
                 conn.disconnect()
             }
         } catch (ce: CancellationException) {
@@ -340,22 +333,19 @@ class WifiIrHubTransmitter internal constructor(
 
         private suspend fun defaultSendUdpAndAwaitReply(host: String, packet: ByteArray, timeoutMs: Int): ByteArray {
             DatagramSocket().use { socket ->
-                val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                    if (cause != null) runCatching { socket.close() }
-                }
                 try {
-                    socket.soTimeout = timeoutMs
-                    val addr = InetAddress.getByName(host)
-                    socket.send(DatagramPacket(packet, packet.size, addr, BroadLinkProtocol.UDP_PORT))
-                    val rx = ByteArray(1024)
-                    val resp = DatagramPacket(rx, rx.size)
-                    socket.receive(resp)
-                    return rx.copyOf(resp.length)
+                    return interruptingOnCancel(interrupt = socket::close) {
+                        socket.soTimeout = timeoutMs
+                        val addr = InetAddress.getByName(host)
+                        socket.send(DatagramPacket(packet, packet.size, addr, BroadLinkProtocol.UDP_PORT))
+                        val rx = ByteArray(1024)
+                        val resp = DatagramPacket(rx, rx.size)
+                        socket.receive(resp)
+                        rx.copyOf(resp.length)
+                    }
                 } catch (e: SocketException) {
                     if (!coroutineContext.isActive) throw CancellationException("BroadLink UDP cancelled", e)
                     throw e
-                } finally {
-                    cancelHandle?.dispose()
                 }
             }
         }
@@ -486,6 +476,7 @@ object BroadLinkProtocol {
     private const val CHECKSUM_INIT = 0xBEAF
     private const val TICK_NUMERATOR = 269.0
     private const val TICK_DENOMINATOR = 8192.0
+    private const val FINAL_GAP_TICKS = 0x0D05
 
     val INITIAL_AES_KEY: ByteArray = hexToBytes("097628343fe99e23765c1513accf8b02")
     val AES_IV: ByteArray = hexToBytes("562e17996d093d28ddb3ba695a2e6f58")
@@ -509,14 +500,14 @@ object BroadLinkProtocol {
 
     /**
      * Converts alternating mark/space microsecond durations to BroadLink IR payload:
-     * `[0x26, repeat=0x00, lenLo, lenHi, <ticks...>, 0x0D, 0x05]`.
+     * `[0x26, repeat=0x00, lenLo, lenHi, <ticks...>]`.
+     *
+     * The packet must end on a space, and any silence will do. A pattern that ends on a mark gets the 102 ms gap that
+     * hubs put at the end of their own recordings (`00 0D 05`). Adding bytes after a space would send another mark.
      */
     fun encodeIrData(patternUs: IntArray, repeatCount: Int = 0): ByteArray {
         val ticks = ByteArrayOutputStream(patternUs.size * 2 + 2)
-        for (rawUs in patternUs) {
-            val units = (rawUs.coerceAtLeast(30) * TICK_NUMERATOR / TICK_DENOMINATOR)
-                .roundToInt()
-                .coerceIn(1, 0xFFFF)
+        fun writeTicks(units: Int) {
             if (units <= 0xFF) {
                 ticks.write(units)
             } else {
@@ -525,8 +516,14 @@ object BroadLinkProtocol {
                 ticks.write(units and 0xFF)
             }
         }
-        ticks.write(0x0D)
-        ticks.write(0x05)
+        for (rawUs in patternUs) {
+            writeTicks(
+                (rawUs.coerceAtLeast(30) * TICK_NUMERATOR / TICK_DENOMINATOR)
+                    .roundToInt()
+                    .coerceIn(1, 0xFFFF),
+            )
+        }
+        if (patternUs.size % 2 == 1) writeTicks(FINAL_GAP_TICKS)
         val body = ticks.toByteArray()
         val out = ByteArray(4 + body.size)
         out[0] = 0x26

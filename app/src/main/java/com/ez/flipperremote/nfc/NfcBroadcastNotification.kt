@@ -112,10 +112,12 @@ class NfcBroadcastNotifier(context: Context) {
     private var startedAtMs: Long = 0L
 
     private var lastSessionKey: String? = null
+    private var lastPostedSpec: NfcBroadcastNotificationSpec? = null
     private var serviceStartRequested: Boolean = false
     private var stopRequested: Boolean = false
     private var sessionGeneration: Long = 0L
     private var hasPostedNotification: Boolean = false
+    private var idleClearedOnce: Boolean = false
 
     fun currentSpec(): NfcBroadcastNotificationSpec? = activeSpec
 
@@ -130,33 +132,47 @@ class NfcBroadcastNotifier(context: Context) {
                 lastSessionKey = spec.sessionKey
             }
             activeSpec = spec
+            lastPostedSpec = spec
             stopRequested = false
             hasPostedNotification = true
+            idleClearedOnce = false
         }
     }
 
     fun sync(spec: NfcBroadcastNotificationSpec?) {
         val snapshotStartMs: Long
-        val shouldStop: Boolean
-        val shouldCancel: Boolean
-        val shouldStartService: Boolean
+        val action: SyncDispatchAction
         val generation: Long
+        val notificationsAllowed = canPostNotifications(appContext)
         synchronized(lock) {
+            val prevActiveSpec = activeSpec
             if (spec == null) {
                 activeSpec = null
                 startedAtMs = 0L
                 lastSessionKey = null
-                shouldStop = NfcBroadcastService.isRunning || serviceStartRequested
-                shouldCancel = true
-                if (shouldStop) {
+                action = decideSyncAction(
+                    spec = null,
+                    prevActiveSpec = prevActiveSpec,
+                    lastPostedSpec = lastPostedSpec,
+                    isServiceRunning = NfcBroadcastService.isRunning,
+                    serviceStartRequested = serviceStartRequested,
+                    stopRequested = stopRequested,
+                    hasPostedNotification = hasPostedNotification,
+                    idleClearedOnce = idleClearedOnce,
+                    notificationsAllowed = notificationsAllowed,
+                )
+                if (action == SyncDispatchAction.STOP_AND_CANCEL) {
                     stopRequested = true
                 }
-                sessionGeneration++
+                if (action != SyncDispatchAction.SKIP) {
+                    sessionGeneration++
+                }
                 generation = sessionGeneration
                 serviceStartRequested = false
                 hasPostedNotification = false
+                lastPostedSpec = null
+                idleClearedOnce = true
                 snapshotStartMs = 0L
-                shouldStartService = false
             } else {
                 val now = System.currentTimeMillis()
                 if (lastSessionKey != spec.sessionKey || startedAtMs <= 0L) {
@@ -165,93 +181,126 @@ class NfcBroadcastNotifier(context: Context) {
                 }
                 activeSpec = spec
                 snapshotStartMs = startedAtMs
-                shouldStop = false
-                shouldCancel = false
-                shouldStartService = shouldStartForegroundService(
+                action = decideSyncAction(
+                    spec = spec,
+                    prevActiveSpec = prevActiveSpec,
+                    lastPostedSpec = lastPostedSpec,
                     isServiceRunning = NfcBroadcastService.isRunning,
+                    serviceStartRequested = serviceStartRequested,
                     stopRequested = stopRequested,
+                    hasPostedNotification = hasPostedNotification,
+                    idleClearedOnce = idleClearedOnce,
+                    notificationsAllowed = notificationsAllowed,
                 )
-                if (shouldStartService) {
+                idleClearedOnce = false
+                if (action == SyncDispatchAction.START_FGS) {
                     stopRequested = false
                     serviceStartRequested = true
                     sessionGeneration++
+                } else if (!notificationsAllowed) {
+                    hasPostedNotification = false
+                    lastPostedSpec = null
                 }
                 generation = sessionGeneration
             }
         }
 
-        if (spec == null) {
-            if (shouldStop) {
+        when (action) {
+            SyncDispatchAction.SKIP -> return
+            SyncDispatchAction.STOP_AND_CANCEL -> {
                 runCatching {
                     appContext.stopService(Intent(appContext, NfcBroadcastService::class.java))
                 }.onFailure { err ->
                     Log.w(TAG, "Could not stop NfcBroadcastService", err)
                 }
-            }
-            if (shouldCancel) {
                 runCatching {
                     NotificationManagerCompat.from(appContext).cancel(NOTIFICATION_ID)
                 }.onFailure { err ->
                     Log.w(TAG, "Could not cancel broadcast notification", err)
                 }
+                return
             }
-            return
-        }
+            SyncDispatchAction.CANCEL_ONLY -> {
+                runCatching {
+                    NotificationManagerCompat.from(appContext).cancel(NOTIFICATION_ID)
+                }.onFailure { err ->
+                    Log.w(TAG, "Could not cancel broadcast notification", err)
+                }
+                return
+            }
+            SyncDispatchAction.POST_DIRECT -> {
+                val nonNullSpec = spec ?: return
+                ensureChannel(appContext)
+                postDirect(buildNotification(appContext, nonNullSpec, snapshotStartMs), nonNullSpec)
+                return
+            }
+            SyncDispatchAction.START_FGS -> {
+                val nonNullSpec = spec ?: return
+                ensureChannel(appContext)
+                val notification = buildNotification(appContext, nonNullSpec, snapshotStartMs)
+                val stillCurrent = synchronized(lock) { sessionGeneration == generation && activeSpec != null }
+                if (!stillCurrent) return
 
-        ensureChannel(appContext)
-        val notification = buildNotification(appContext, spec, snapshotStartMs)
-        if (!shouldStartService) {
-            postDirect(notification)
-            return
-        }
+                val startedFgs = runCatching {
+                    ContextCompat.startForegroundService(
+                        appContext,
+                        Intent(appContext, NfcBroadcastService::class.java).putExtra(
+                            NfcBroadcastService.EXTRA_SESSION_GENERATION,
+                            generation,
+                        ),
+                    )
+                    synchronized(lock) {
+                        if (sessionGeneration == generation && activeSpec != null) {
+                            hasPostedNotification = notificationsAllowed
+                            lastPostedSpec = if (notificationsAllowed) nonNullSpec else null
+                        }
+                    }
+                    true
+                }.getOrElse { err ->
+                    synchronized(lock) {
+                        if (sessionGeneration == generation) {
+                            serviceStartRequested = false
+                        }
+                    }
+                    Log.w(TAG, "Foreground service start unavailable; falling back to ongoing notification", err)
+                    false
+                }
 
-        val stillCurrent = synchronized(lock) { sessionGeneration == generation && activeSpec != null }
-        if (!stillCurrent) return
-
-        val startedFgs = runCatching {
-            ContextCompat.startForegroundService(
-                appContext,
-                Intent(appContext, NfcBroadcastService::class.java).putExtra(
-                    NfcBroadcastService.EXTRA_SESSION_GENERATION,
-                    generation,
-                ),
-            )
-            synchronized(lock) {
-                if (sessionGeneration == generation && activeSpec != null) {
-                    hasPostedNotification = true
+                if (!startedFgs) {
+                    postDirect(notification, nonNullSpec)
                 }
             }
-            true
-        }.getOrElse { err ->
-            synchronized(lock) {
-                if (sessionGeneration == generation) {
-                    serviceStartRequested = false
-                }
-            }
-            Log.w(TAG, "Foreground service start unavailable; falling back to ongoing notification", err)
-            false
-        }
-
-        if (!startedFgs) {
-            postDirect(notification)
         }
     }
 
     fun repostIfActive() {
         val spec = activeSpec ?: return
         ensureChannel(appContext)
-        postDirect(buildNotification(appContext, spec, currentStartedAtMs()))
+        postDirect(buildNotification(appContext, spec, currentStartedAtMs()), spec)
     }
 
     @SuppressLint("MissingPermission")
-    private fun postDirect(notification: Notification) {
+    private fun postDirect(notification: Notification, spec: NfcBroadcastNotificationSpec) {
         if (!canPostNotifications(appContext)) return
         runCatching {
             NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID, notification)
-            synchronized(lock) { hasPostedNotification = true }
+            synchronized(lock) {
+                if (activeSpec == spec) {
+                    hasPostedNotification = true
+                    lastPostedSpec = spec
+                }
+            }
         }.onFailure { err ->
             Log.w(TAG, "Could not post broadcast notification", err)
         }
+    }
+
+    internal enum class SyncDispatchAction {
+        SKIP,
+        CANCEL_ONLY,
+        STOP_AND_CANCEL,
+        POST_DIRECT,
+        START_FGS,
     }
 
     companion object {
@@ -267,6 +316,35 @@ class NfcBroadcastNotifier(context: Context) {
             isServiceRunning: Boolean,
             stopRequested: Boolean,
         ): Boolean = !isServiceRunning || stopRequested
+
+        internal fun decideSyncAction(
+            spec: NfcBroadcastNotificationSpec?,
+            prevActiveSpec: NfcBroadcastNotificationSpec?,
+            lastPostedSpec: NfcBroadcastNotificationSpec?,
+            isServiceRunning: Boolean,
+            serviceStartRequested: Boolean,
+            stopRequested: Boolean,
+            hasPostedNotification: Boolean,
+            idleClearedOnce: Boolean,
+            notificationsAllowed: Boolean,
+        ): SyncDispatchAction {
+            if (spec == null) {
+                val shouldStop = isServiceRunning || serviceStartRequested
+                if (shouldStop) return SyncDispatchAction.STOP_AND_CANCEL
+                val shouldCancel = !idleClearedOnce || hasPostedNotification || prevActiveSpec != null
+                return if (shouldCancel) SyncDispatchAction.CANCEL_ONLY else SyncDispatchAction.SKIP
+            }
+            if (shouldStartForegroundService(isServiceRunning = isServiceRunning, stopRequested = stopRequested)) {
+                return SyncDispatchAction.START_FGS
+            }
+            if (!notificationsAllowed) {
+                return SyncDispatchAction.SKIP
+            }
+            if (hasPostedNotification && lastPostedSpec == spec) {
+                return SyncDispatchAction.SKIP
+            }
+            return SyncDispatchAction.POST_DIRECT
+        }
 
         fun canPostNotifications(context: Context): Boolean {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

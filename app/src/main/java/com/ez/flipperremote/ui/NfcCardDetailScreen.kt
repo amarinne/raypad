@@ -161,14 +161,14 @@ fun CardDetailScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // NFC restarts during root transitions; hide until settled so the panel cannot flash in.
-            if (!busy && !capabilities.hasNfcHardware) {
+            // NFC restarts during root transitions and loads async on cold start; hide until settled.
+            if (shouldShowNfcHardwareAbsentBanner(capabilities, busy)) {
                 item(key = "nfc_absent") {
                     HeroPanel(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                         Text("No NFC hardware", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     }
                 }
-            } else if (!busy && !capabilities.isNfcEnabled) {
+            } else if (shouldShowNfcDisabledBanner(capabilities, busy)) {
                 item(key = "nfc_off") {
                     HeroPanel(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                         Row(
@@ -426,7 +426,7 @@ private fun CardDetailHeroCard(
                 isActiveHce = isActiveHce,
                 hasSu = hasSu,
                 hasEmbeddedNdef = card.hasEmbeddedNdef,
-                enabled = capabilities.hasNfcHardware,
+                enabled = !capabilities.isLoaded || capabilities.hasNfcHardware,
                 busy = busy,
                 busyStage = busyStage,
                 pendingAction = pendingAction,
@@ -486,6 +486,16 @@ private fun CardDetailHeroCard(
         }
     }
 }
+
+internal fun shouldShowNfcHardwareAbsentBanner(
+    capabilities: PhoneNfcCapabilities,
+    busy: Boolean,
+): Boolean = capabilities.isLoaded && !busy && !capabilities.hasNfcHardware
+
+internal fun shouldShowNfcDisabledBanner(
+    capabilities: PhoneNfcCapabilities,
+    busy: Boolean,
+): Boolean = capabilities.isLoaded && !busy && capabilities.hasNfcHardware && !capabilities.isNfcEnabled
 
 internal enum class NfcCardEmulationMode {
     Broadcast,
@@ -830,13 +840,13 @@ fun ScanCardScreen(
                 if (isScanning) {
                     AppLinearProgress(color = MaterialTheme.colorScheme.secondary)
                 }
-                if (!capabilities.hasNfcHardware) {
+                if (capabilities.isLoaded && !capabilities.hasNfcHardware) {
                     Text(
                         text = "No NFC hardware on this device",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                } else if (!capabilities.isNfcEnabled) {
+                } else if (capabilities.isLoaded && !capabilities.isNfcEnabled) {
                     Button(
                         onClick = { openAndroidNfcSettings(context, payment = false) },
                         modifier = Modifier.fillMaxWidth().height(48.dp),
